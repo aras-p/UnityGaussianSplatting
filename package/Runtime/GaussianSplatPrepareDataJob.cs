@@ -115,7 +115,8 @@ namespace GaussianSplatting.Runtime
             splat.color = GaussianUtils.SH0ToColor(new float3(PlyFloat(row, 10), PlyFloat(row, 11), PlyFloat(row, 12)));
             // opacity is logit encoded
             float logit = PlyFloat(row, 13);
-            splat.opacity = math.isfinite(logit) ? GaussianUtils.Sigmoid(logit) : float.NaN;
+            // sigmoid(+inf) = 1 and sigmoid(-inf) = 0; some exporters write fully opaque splats as +inf
+            splat.opacity = math.isnan(logit) ? float.NaN : GaussianUtils.Sigmoid(logit);
             for (int c = 0; c < shCoefficients; ++c)
                 coefficients[c] = new float3(PlyFloat(row, 14 + c), PlyFloat(row, 14 + c + shCoefficients), PlyFloat(row, 14 + c + shCoefficients * 2));
             return splat;
