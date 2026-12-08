@@ -74,6 +74,13 @@ namespace GaussianSplatting.Runtime
         internal Shader shaderDebugPoints { get; private set; }
         internal ComputeShader csUtilities { get; private set; }
 
+        internal ComputeShader csShadowUtilities { get; private set; }
+        internal Shader shaderShadowCasterSplat { get; private set; }
+        internal Shader shaderShadowCasterMesh { get; private set; }
+        internal Shader shaderDeferredShadow { get; private set; }
+        internal bool shadowResourcesFound => csShadowUtilities != null && shaderShadowCasterSplat != null &&
+            shaderShadowCasterMesh != null && shaderDeferredShadow != null && SystemInfo.supportsComputeShaders;
+
         void Awake()
         {
             if (ms_Instance != null && ms_Instance != this && ms_Instance.gameObject.hideFlags == HideFlags.HideAndDontSave)
@@ -92,6 +99,11 @@ namespace GaussianSplatting.Runtime
             shaderComposite = Resources.Load<Shader>("GaussianComposite");
             shaderDebugPoints = Resources.Load<Shader>("GaussianDebugRenderPoints");
             csUtilities = Resources.Load<ComputeShader>("GaussianSplatUtilities");
+
+            csShadowUtilities = Resources.Load<ComputeShader>("GaussianShadowUtilities");
+            shaderShadowCasterSplat = Resources.Load<Shader>("ShadowCasterSplat");
+            shaderShadowCasterMesh = Resources.Load<Shader>("ShadowCasterMesh");
+            shaderDeferredShadow = Resources.Load<Shader>("GaussianDeferredShadow");
 
             resourcesFound = shaderSplats != null && shaderComposite != null && shaderDebugPoints != null &&
                              csUtilities != null && SystemInfo.supportsComputeShaders;

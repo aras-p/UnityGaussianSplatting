@@ -27,6 +27,32 @@ namespace GaussianSplatting.Runtime
         public static GaussianSplatRenderSystem instance => ms_Instance ??= new GaussianSplatRenderSystem();
         static GaussianSplatRenderSystem ms_Instance;
 
+        [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.SubsystemRegistration)]
+        static void ResetStaticState()
+        {
+            var previous = ms_Instance;
+            if (previous == null)
+                return;
+
+            previous.CleanupAfterAllSplatsDeleted();
+            ms_Instance = null;
+
+            // ExecuteAlways components can stay enabled when scene reload is disabled.
+            foreach (var splat in previous.m_Splats.Keys)
+            {
+                if (splat != null && splat.isActiveAndEnabled)
+                    instance.RegisterSplat(splat);
+            }
+            foreach (var shadow in previous.m_ShadowRenderers)
+            {
+                if (shadow != null && shadow.isActiveAndEnabled)
+                {
+                    shadow.MarkShadowsDirty();
+                    instance.RegisterShadowRenderer(shadow);
+                }
+            }
+        }
+
         readonly Dictionary<GaussianSplatRenderer, MaterialPropertyBlock> m_Splats = new();
         readonly HashSet<Camera> m_CameraCommandBuffersDone = new();
         readonly List<(GaussianSplatRenderer, MaterialPropertyBlock)> m_ActiveSplats = new();
@@ -36,6 +62,9 @@ namespace GaussianSplatting.Runtime
             new(GaussianSplatRenderer.Props.GaussianSplatDepthRT)
         };
 
+        readonly List<GaussianSplatShadowRenderer> m_ShadowRenderers = new();
+        RenderTexture m_ActiveShadowCubemap;
+        Cubemap m_DummyShadowCubemap;
         CommandBuffer m_CommandBuffer;
         GraphicsBuffer m_QuadIndexBuffer;
         GraphicsBuffer m_GlobalUniforms;
@@ -47,7 +76,7 @@ namespace GaussianSplatting.Runtime
         readonly MaterialPropertyBlock m_DrawProperties = new();
         int m_SplatCount;
         string m_BufferError;
-        const int kGpuViewDataSize = 28;
+        const int kGpuViewDataSize = 40;
         GaussianSplatTemporalAccumulator m_TemporalAccumulator;
         int m_SceneVersion;
 #if UNITY_EDITOR
@@ -89,6 +118,105 @@ namespace GaussianSplatting.Runtime
                 CleanupAfterAllSplatsDeleted();
         }
 
+        public void RegisterShadowRenderer(GaussianSplatShadowRenderer sr)
+        {
+            if (!m_ShadowRenderers.Contains(sr))
+                m_ShadowRenderers.Add(sr);
+        }
+
+        public void UnregisterShadowRenderer(GaussianSplatShadowRenderer sr)
+        {
+            if (m_ShadowRenderers.Remove(sr) && m_ShadowRenderers.Count == 0)
+            {
+                m_ActiveShadowCubemap = null;
+                if (m_Splats.Count == 0)
+                    DestroyDummyShadowCubemap();
+            }
+        }
+
+        public GaussianSplatShadowRenderer GetActiveShadowRenderer()
+        {
+            foreach (var sr in m_ShadowRenderers)
+            {
+                if (sr != null && sr.isActiveAndEnabled && sr.HasValidSplatSources &&
+                    sr.HasValidLightSource && sr.HasValidShadowCasterSetup)
+                    return sr;
+            }
+            return null;
+        }
+
+        public void SetActiveShadowCubemap(RenderTexture cubemap)
+        {
+            m_ActiveShadowCubemap = cubemap;
+        }
+
+        internal Texture GetActiveShadowCubemapForCompute(out bool enabled)
+        {
+            enabled = m_ActiveShadowCubemap != null && m_ActiveShadowCubemap.IsCreated();
+            if (enabled)
+                return m_ActiveShadowCubemap;
+
+            return GetDummyShadowCubemap();
+        }
+
+        internal void SetWriteDepthGBuffer(CommandBuffer cmd, bool enabled)
+        {
+            if (enabled) cmd.EnableShaderKeyword("GS_WRITE_DEPTH_GBUFFER");
+            else cmd.DisableShaderKeyword("GS_WRITE_DEPTH_GBUFFER");
+        }
+
+        internal void SetSoftDepthTest(CommandBuffer cmd, bool enabled)
+        {
+            if (enabled) cmd.EnableShaderKeyword("GS_SOFT_DEPTH_TEST");
+            else cmd.DisableShaderKeyword("GS_SOFT_DEPTH_TEST");
+        }
+
+        internal void SetShadowDisabledGlobals(CommandBuffer cmd)
+        {
+            cmd.SetGlobalInteger(GaussianSplatRenderer.Props.ShadowEnabled, 0);
+            cmd.SetGlobalInteger(GaussianSplatRenderer.Props.UseGBufferDepth, 0);
+            var dummy = GetDummyShadowCubemap();
+            cmd.SetGlobalTexture(GaussianSplatRenderer.Props.ShadowCubemap, dummy);
+            cmd.SetGlobalTexture(GaussianSplatRenderer.Props.SplatOnlyShadowCubemap, dummy);
+        }
+
+        internal Cubemap GetDummyShadowCubemap()
+        {
+            if (m_DummyShadowCubemap == null)
+            {
+                m_DummyShadowCubemap = new Cubemap(1, TextureFormat.RGBA32, false)
+                {
+                    name = "GS_DummyShadowCubemap",
+                    hideFlags = HideFlags.HideAndDontSave,
+                    filterMode = FilterMode.Point
+                };
+                for (int face = 0; face < 6; ++face)
+                    m_DummyShadowCubemap.SetPixel((CubemapFace)face, 0, 0, Color.white);
+                m_DummyShadowCubemap.Apply(false, true);
+            }
+            return m_DummyShadowCubemap;
+        }
+
+        void DestroyDummyShadowCubemap()
+        {
+            if (m_DummyShadowCubemap == null)
+                return;
+            if (Application.isPlaying)
+                UnityEngine.Object.Destroy(m_DummyShadowCubemap);
+            else
+                UnityEngine.Object.DestroyImmediate(m_DummyShadowCubemap);
+            m_DummyShadowCubemap = null;
+        }
+
+        internal void GatherAllValidSplatRenderers(List<GaussianSplatRenderer> dst)
+        {
+            dst.Clear();
+            foreach (var gs in m_Splats.Keys)
+                if (gs && gs.isActiveAndEnabled && gs.HasValidRenderSetup)
+                    dst.Add(gs);
+            dst.Sort((a, b) => a.GetInstanceID().CompareTo(b.GetInstanceID()));
+        }
+
         void CleanupAfterAllSplatsDeleted()
         {
             if (m_CameraCommandBuffersDone != null)
@@ -104,6 +232,8 @@ namespace GaussianSplatting.Runtime
                 m_CameraCommandBuffersDone.Clear();
             }
 
+            DestroyDummyShadowCubemap();
+            m_ActiveShadowCubemap = null;
             m_ActiveSplats.Clear();
             DisposeSplatBuffers();
             m_Sorter = null;
@@ -376,6 +506,12 @@ namespace GaussianSplatting.Runtime
             return m_MatComposite;
         }
 
+        internal GraphicsBuffer GetOrCreateQuadIndexBuffer()
+        {
+            EnsureQuadIndexBuffer();
+            return m_QuadIndexBuffer;
+        }
+
         void EnsureQuadIndexBuffer()
         {
             if (m_QuadIndexBuffer != null)
@@ -429,6 +565,9 @@ namespace GaussianSplatting.Runtime
             }
 
             InitialClearCmdBuffer(cam);
+            SetWriteDepthGBuffer(m_CommandBuffer, false);
+            SetSoftDepthTest(m_CommandBuffer, false);
+            SetShadowDisabledGlobals(m_CommandBuffer);
 
             var options = GaussianSplatRenderingOptions.instance;
             bool temporal = options.temporalFilter != StochasticTemporalFilter.None;
@@ -511,6 +650,14 @@ namespace GaussianSplatting.Runtime
 
         internal static class Props
         {
+            public static readonly int ShadowCubemap = Shader.PropertyToID("_ShadowCubemap");
+            public static readonly int SplatOnlyShadowCubemap = Shader.PropertyToID("_SplatOnlyShadowCubemap");
+            public static readonly int ShadowEnabled = Shader.PropertyToID("_ShadowEnabled");
+            public static readonly int GaussianDepthRT = Shader.PropertyToID("_GaussianDepthRT");
+            public static readonly int UseGBufferDepth = Shader.PropertyToID("_GSUseGBufferDepth");
+            public static readonly int CameraDepthTexture = Shader.PropertyToID("_GSCameraDepthTexture");
+            public static readonly int CameraZBufferParams = Shader.PropertyToID("_GSCameraZBufferParams");
+            public static readonly int SoftDepthOrthoParams = Shader.PropertyToID("_GSSoftDepthOrthoParams");
             public static readonly int SrcBlend = Shader.PropertyToID("_SrcBlend");
             public static readonly int DstBlend = Shader.PropertyToID("_DstBlend");
             public static readonly int ZWrite = Shader.PropertyToID("_ZWrite");
@@ -632,6 +779,16 @@ namespace GaussianSplatting.Runtime
             UnityEditor.EditorApplication.QueuePlayerLoopUpdate();
             UnityEditor.SceneView.RepaintAll();
 #endif
+        }
+
+        internal GraphicsBuffer GpuPosData => m_GpuPosData;
+        internal GraphicsBuffer GpuOtherData => m_GpuOtherData;
+
+        internal void SetShadowGeometryOnCS(CommandBuffer cmd, ComputeShader cs, int kernel)
+        {
+            cmd.SetComputeBufferParam(cs, kernel, Props.SplatPos, m_GpuPosData);
+            cmd.SetComputeBufferParam(cs, kernel, Props.SplatOther, m_GpuOtherData);
+            cmd.SetComputeIntParam(cs, Props.SplatCount, m_SplatCount);
         }
 
         void SetDataOnCS(CommandBuffer cmb)

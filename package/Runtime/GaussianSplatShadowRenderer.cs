@@ -1,0 +1,1128 @@
+﻿// SPDX-License-Identifier: MIT
+
+using System.Collections.Generic;
+using Unity.Profiling;
+using Unity.Profiling.LowLevel;
+using UnityEngine;
+using UnityEngine.Experimental.Rendering; // Required for TextureHandle in some Unity versions
+using UnityEngine.Rendering;
+using UnityEngine.Serialization;
+
+namespace GaussianSplatting.Runtime
+{
+    [ExecuteAlways]
+    public class GaussianSplatShadowRenderer : MonoBehaviour
+    {
+        public enum ShadowSoftnessQuality { Hard = 0, Medium = 1, High = 2 }
+
+        public enum ShadowBackendMode { StochasticDepth = 0, QuantileTransmittance = 1 }
+        public enum ShadowDebugViewMode { None = 0, Depth = 1, Normal = 2, DepthVariance = 3, RawShadow = 4, DenoisedShadow = 5 }
+
+        [Header("광원 설정 (Light Settings)")]
+        [Tooltip("그림자에 사용할 Unity 점 광원입니다. 지정하면 아래의 광원 위치보다 우선합니다.")]
+        public Light pointLight;
+        [FormerlySerializedAs("pointLightPosition")]
+        [Tooltip("Unity 점 광원을 지정하지 않았을 때 사용할 광원 위치입니다.")]
+        public Transform pointLightTransform;
+        [Tooltip("Unity 광원의 색상, 색온도, 강도, 범위를 사용합니다.")]
+        public bool syncUnityLightSettings = true;
+
+        [Range(0.0f, 2.0f), Tooltip("그림자가 없는 영역의 밝기 배율입니다.")]
+        public float lightBrightness = 1.0f;
+        [Range(0.0f, 1.0f), Tooltip("그림자가 진 영역의 밝기")]
+        public float shadowBrightness = 0.2f;
+
+        [Tooltip("선형 색 공간에서 조명을 계산합니다.")]
+        public bool useLinearLighting = true;
+        [Tooltip("광원과의 거리에 따라 밝기를 줄이고 광원 범위에 이르면 빛을 없앱니다.")]
+        public bool enableDistanceAttenuation = false;
+        [Min(0.1f), Tooltip("Unity 광원 설정과 동기화하지 않을 때 거리 감쇠에 사용할 범위입니다.")]
+        public float lightRange = 10.0f;
+        [Min(0.01f), Tooltip("광원 가까이에서 밝기가 급격히 커지는 것을 완화하는 거리입니다.")]
+        public float attenuationSoftening = 1.0f;
+
+        [Header("소프트 섀도우 (Soft Shadows / PCF)")]
+        [Tooltip("그림자 필터의 샘플 수입니다. Hard는 1개, Medium은 9개, High는 17개를 사용합니다.")]
+        public ShadowSoftnessQuality shadowSoftnessQuality = ShadowSoftnessQuality.Medium;
+        [Range(0.0f, 4.0f), Tooltip("큐브맵 텍셀 단위로 지정하는 그림자 필터 반경입니다.")]
+        public float pcfFilterRadius = 1.5f;
+        [Range(0.0f, 2.0f), Tooltip("기본 깊이 바이어스에 더할 텍셀의 월드 공간 크기 배율입니다.")]
+        public float shadowDistanceBiasScale = 0.5f;
+
+        [Header("그림자 맵 설정 (Shadow Map Settings)")]
+        public int shadowCubemapResolution = 1024;
+        public float lightNearPlane = 0.5f;
+        public float lightFarPlane = 100.0f;
+        public float shadowBias = 0.005f;
+
+        [Range(0.0f, 1.0f)]
+        [Tooltip("그림자 맵 생성 시 이 알파 값보다 낮은 스플랫은 그리지 않습니다.")]
+        public float shadowAlphaCutoff = 0.10f;
+
+        [Tooltip("정적 그림자 베이크 완료 후 일정 프레임이 지나면 임시 GPU 버퍼를 해제해 VRAM을 절약합니다.")]
+        public bool releaseTransientBuffersWhenStatic = false;
+
+        [Header("볼류메트릭 캐스터 & 플로터 필터 (Volumetric Caster)")]
+        [Tooltip("현재 확률적 깊이 방식만 지원합니다.")]
+        [HideInInspector] public ShadowBackendMode shadowBackendMode = ShadowBackendMode.StochasticDepth;
+        [Range(0.01f, 0.9f), Tooltip("그림자를 드리우는 최소 불투명도입니다.")]
+        public float shadowMinOpacity = 0.10f;
+        [Range(0.1f, 1.0f), Tooltip("이 불투명도부터 표면을 불투명하게 처리합니다.")]
+        public float shadowSolidOpacity = 0.85f;
+        [Range(0.0f, 1.5f), Tooltip("두께에 비례해 그림자 깊이를 뒤로 미는 비율입니다.")]
+        public float shadowBackfaceBias = 0.6f;
+        [Range(0.0f, 0.5f), Tooltip("그림자 깊이를 뒤로 미는 최대 거리입니다.")]
+        public float shadowMaxBackfacePush = 0.08f;
+        [Min(0.0f), Tooltip("이보다 큰 저밀도 스플랫을 제외합니다. 0이면 크기 필터를 끕니다.")]
+        public float shadowMaxFloaterScale = 0.75f;
+        [Range(0.0f, 1.0f), Tooltip("큰 스플랫을 제외할 불투명도 상한입니다.")]
+        public float shadowMaxFloaterOpacity = 0.45f;
+
+        [Range(0.0f, 0.9f), Tooltip("카메라 측 깊이 G-Buffer 누적에서 제외할 최소 스플랫 알파입니다. 공중 미세 플로터가 뒤쪽 그림자를 가리는 현상을 방지합니다.")]
+        public float receiverDepthAlphaCutoff = 0.18f;
+        [Range(0.5f, 4.0f), Tooltip("카메라 측 깊이 G-Buffer 누적 가중치 지수입니다. 값이 클수록 불투명 표면에 깊이가 더 강하게 밀착됩니다.")]
+        public float receiverDepthAlphaPower = 1.5f;
+
+        [Header("지연 그림자 & 디노이저 (Deferred Shadow & Denoiser)")]
+        [Range(0.0f, 4.0f), Tooltip("표면 기울기에 따른 깊이 보정량입니다.")]
+        public float shadowNormalBias = 1.25f;
+        [Range(0.0f, 4.0f), Tooltip("깊이 편차에 따른 보정량입니다.")]
+        public float shadowVarianceBias = 1.5f;
+        [Tooltip("차폐물과의 거리에 따라 그림자 경계를 부드럽게 합니다.")]
+        public bool enablePCSS = false;
+        [Min(0.001f), Tooltip("부드러운 그림자 계산에 사용할 광원 반경입니다.")]
+        public float lightRadius = 0.15f;
+        [Tooltip("깊이와 법선을 기준으로 그림자 노이즈를 줄입니다.")]
+        public bool enableDenoiser = true;
+        [Range(0.002f, 0.2f), Tooltip("필터가 허용하는 깊이 차이입니다.")]
+        public float denoiserDepthSigma = 0.025f;
+        [Range(1.0f, 64.0f), Tooltip("법선 방향 차이에 대한 필터 민감도입니다.")]
+        public float denoiserNormalPower = 16.0f;
+        [Tooltip("가로와 세로 해상도를 절반으로 줄여 그림자를 계산합니다.")]
+        public bool halfResShadow = false;
+
+        [Header("합성 & 색조 (Composition & Tint)")]
+        [Tooltip("그림자가 진 영역의 색조입니다.")]
+        public Color shadowTintColor = new Color(0.85f, 0.90f, 1.0f, 1.0f);
+        [Range(0.0f, 1.0f), Tooltip("이미 구워진 그림자의 밝기를 보존하는 비율입니다.")]
+        public float bakedShadowPreserve = 0.25f;
+        [Range(0.5f, 0.99f), Tooltip("광원 범위에서 그림자가 옅어지기 시작하는 지점입니다.")]
+        public float shadowFarFadeStart = 0.85f;
+
+        [Header("Unity 메시 상호 그림자 (Mesh Shadows)")]
+        [Tooltip("메시를 그림자 큐브맵에 그립니다.")]
+        public bool enableMeshShadowCasting = true;
+        [Tooltip("그림자를 드리울 메시 레이어입니다.")]
+        public LayerMask meshShadowCasterLayers = ~0;
+        [Tooltip("메시 표면에 스플랫 그림자를 표시하는 선택적 전체 화면 근사 효과입니다. 주변광과 다른 광원도 어두워질 수 있습니다. 직접광에만 적용하려면 GaussianShadowCommon.hlsl의 SampleGaussianSplatOnlyPointShadow를 사용하세요.")]
+        public bool enableMeshShadowReceiving = false;
+        [Range(0.0f, 1.0f), Tooltip("메시가 받는 그림자의 강도입니다.")]
+        public float meshShadowStrength = 0.75f;
+
+        [Header("셰이더 참조 (Shader Reference)")]
+        public Shader shadowCasterShader;
+        [Tooltip("그림자 마스크 계산과 필터링에 사용할 셰이더입니다.")]
+        public Shader deferredShadowShader;
+        public Shader meshShadowCasterShader;
+
+        public ComputeShader shadowUtilitiesOverride;
+
+        private Shader ResolveShadowCasterShader() => shadowCasterShader ? shadowCasterShader : GaussianSplatRenderingOptions.instance.shaderShadowCasterSplat;
+        private Shader ResolveDeferredShadowShader() => deferredShadowShader ? deferredShadowShader : GaussianSplatRenderingOptions.instance.shaderDeferredShadow;
+        private Shader ResolveMeshShadowCasterShader() => meshShadowCasterShader ? meshShadowCasterShader : GaussianSplatRenderingOptions.instance.shaderShadowCasterMesh;
+        internal bool HasValidShadowCasterSetup => ResolveShadowCasterShader() && EnsureShadowCompute();
+        internal bool HasValidDeferredShadowSetup => ResolveDeferredShadowShader() != null;
+
+        [Header("디버깅 (Debugging)")]
+        [Tooltip("화면에 표시할 그림자 중간 결과입니다.")]
+        public ShadowDebugViewMode debugViewMode = ShadowDebugViewMode.None;
+        [Tooltip("디버깅을 위해 매 프레임 큐브맵 렌더링을 강제합니다 (성능 저하 유발).")]
+        public bool forceCubemapRenderForDebug = false;
+        [Tooltip("Scene 뷰에서 광원 위치, Near/Far 큐브맵 범위 및 감쇠 반경 기즈모를 표시합니다.")]
+        public bool showShadowGizmos = true;
+
+        private RenderTexture m_ShadowCubemapRT; // URP 경로에서 재사용할 큐브맵 RT
+        private RenderTexture m_SplatOnlyShadowCubemapRT;
+        private Material m_MeshShadowCasterMaterial;
+        private readonly List<Renderer> m_MeshCasterScratch = new();
+        private readonly List<Material> m_MeshMaterialScratch = new();
+        private int m_MeshCasterHash, m_PreviousMeshCasterHash;
+        private bool m_ShadowCubemapValid;
+        private Material m_DeferredShadowMaterial;
+        private Material m_ShadowCasterMaterial;
+        readonly List<GaussianSplatRenderer> m_SplatRenderersScratch = new();
+        readonly List<(int id, int count, GraphicsBuffer pos, GraphicsBuffer other, float scale, float opacity)> m_PreviousGeometry = new();
+        readonly List<Matrix4x4> m_PreviousMatrices = new();
+        int m_TotalSplats;
+        string m_BufferError;
+        const int kLightViewDataStride = 52;
+        const int kSharedLightDataStride = 44;
+        const int kIdleFramesBeforeRelease = 4;
+        private bool m_SharedDataDirty = true;
+        private bool m_LightDirty = true;
+        private int m_IdleFramesSinceBake;
+        private int m_LastShadowFrame;
+
+        internal bool HasValidSplatSources
+        {
+            get
+            {
+                GaussianSplatRenderSystem.instance.GatherAllValidSplatRenderers(m_SplatRenderersScratch);
+                return m_SplatRenderersScratch.Count > 0;
+            }
+        }
+
+        bool CanAllocateShadowBuffers()
+        {
+            long total = 0;
+            string error = null;
+            m_SplatUtilitiesCS.GetKernelThreadGroupSizes(m_SharedKernel, out uint sharedGroupSize, out _, out _);
+            m_SplatUtilitiesCS.GetKernelThreadGroupSizes(m_ViewKernel, out uint viewGroupSize, out _, out _);
+            foreach (var gs in m_SplatRenderersScratch)
+            {
+                total += gs.splatCount;
+                if (gs.splatCount > 65535L * System.Math.Min(sharedGroupSize, viewGroupSize))
+                    error = $"Cannot render shadows for '{gs.name}': splat count exceeds the compute dispatch limit.";
+            }
+            if (total > int.MaxValue || total * kLightViewDataStride > SystemInfo.maxGraphicsBufferSize)
+                error = $"Cannot render shadows for {total:N0} splats: the light view buffer exceeds the device limit.";
+            if (error != null && error != m_BufferError)
+                Debug.LogError(error, this);
+            m_BufferError = error;
+            if (error != null) return false;
+            m_TotalSplats = (int)total;
+            return true;
+        }
+
+        internal bool HasValidLightSource => pointLight != null
+            ? (pointLight.isActiveAndEnabled && pointLight.type == LightType.Point)
+            : pointLightTransform != null;
+        private Transform EffectiveLightTransform => pointLight != null ? pointLight.transform : pointLightTransform;
+
+        // 이전 상태 저장 변수들
+        private Vector3 m_PreviousLightPosition;
+        private int m_PreviousResolution;
+        private float m_PreviousNear;
+        private float m_PreviousFar;
+        private float m_PreviousAlpha;
+        int m_PreviousSplatCount;
+
+        Vector4 FloaterParams => new Vector4(shadowMinOpacity, shadowMaxFloaterScale, shadowMaxFloaterOpacity, 0f);
+        Vector4 CasterParams => new Vector4(shadowMinOpacity, shadowSolidOpacity, shadowBackfaceBias, shadowMaxBackfacePush);
+        Vector4 m_PreviousFloaterParams, m_PreviousCasterParams;
+        bool m_PreviousMeshCasting;
+        LayerMask m_PreviousCasterLayers;
+
+        // Shader Property IDs
+        // 컴퓨트 셰이더 및 섀도우 캐스터 셰이더용 ID
+        private static readonly int s_LightMVPMatrixID = Shader.PropertyToID("_LightMVPMatrix");
+        private static readonly int s_LightObjectMaxScaleID = Shader.PropertyToID("_LightObjectMaxScale");
+        private static readonly int s_LightIndirectArgsID = Shader.PropertyToID("_LightIndirectArgs");
+        private static readonly int s_LightModelViewMatrixID = Shader.PropertyToID("_LightModelViewMatrix");
+        private static readonly int s_LightProjMatrixID = Shader.PropertyToID("_LightProjMatrix");
+        private static readonly int s_LightScreenParamsID_Shadow = Shader.PropertyToID("_LightScreenParams"); // 섀도우캐스터용
+        private static readonly int s_LightSplatViewDataOutputID = Shader.PropertyToID("_LightSplatViewDataOutput");
+        private static readonly int s_SharedLightDataInputID = Shader.PropertyToID("_SharedLightDataInput");
+        private static readonly int s_SharedLightDataOutputID = Shader.PropertyToID("_SharedLightDataOutput");
+
+        private static readonly int s_ShadowAlphaCutoffID = Shader.PropertyToID("_ShadowAlphaCutoff");
+
+        // 주 스플랫 셰이더에 전달할 광원 파라미터 ID
+        private static readonly int s_PointLightPositionID_Main = Shader.PropertyToID("_PointLightPosition");
+        private static readonly int s_ShadowBiasID_Main = Shader.PropertyToID("_GSShadowBias");
+        private static readonly int s_LightFarPlaneID_Main = Shader.PropertyToID("_LightFarPlaneGS");
+        private static readonly int s_LightNearPlaneID_Main = Shader.PropertyToID("_LightNearPlaneGS");
+
+        private static readonly int s_LightZBufferParamsID_Main = Shader.PropertyToID("_LightZBufferParams");
+
+        private static readonly int s_LightBrightnessID_Main = Shader.PropertyToID("_LightBrightness");
+        private static readonly int s_ShadowBrightnessID_Main = Shader.PropertyToID("_ShadowBrightness");
+        private static readonly int s_ShadowPcfParamsID_Main = Shader.PropertyToID("_ShadowPcfParams");
+        private static readonly int s_PointLightColorID_Main = Shader.PropertyToID("_PointLightColor");
+        private static readonly int s_PointLightAttenParamsID_Main = Shader.PropertyToID("_PointLightAttenParams");
+
+        private static readonly int s_ShadowFloaterParamsID = Shader.PropertyToID("_ShadowFloaterParams");
+        private static readonly int s_ShadowMinOpacityID = Shader.PropertyToID("_ShadowMinOpacity");
+        private static readonly int s_ShadowCasterParamsID = Shader.PropertyToID("_ShadowCasterParams");
+        private static readonly int s_ShadowBackendModeID = Shader.PropertyToID("_ShadowBackendMode");
+        private static readonly int s_GSDepthFilterParamsID = Shader.PropertyToID("_GSDepthFilterParams");
+        private static readonly int s_ShadowReceiverParamsID = Shader.PropertyToID("_ShadowReceiverParams");
+        private static readonly int s_ShadowTintColorID = Shader.PropertyToID("_ShadowTintColor");
+        private static readonly int s_GaussianDepthRTID = Shader.PropertyToID("_GaussianDepthRT");
+        private static readonly int s_GSCameraDepthTextureID = Shader.PropertyToID("_GSCameraDepthTexture");
+        internal static readonly int CompositeViewportId = Shader.PropertyToID("_GSCompositeViewport");
+        private static readonly int s_GSDepthRTScaleID = Shader.PropertyToID("_GSDepthRTScale");
+        private static readonly int s_GSShadowMaskScaleID = Shader.PropertyToID("_GSShadowMaskScale");
+        private static readonly int s_GSCameraInvProjID = Shader.PropertyToID("_GSCameraInvProj");
+        private static readonly int s_GSCameraToWorldID = Shader.PropertyToID("_GSCameraToWorld");
+        private static readonly int s_GSCameraInvVPID = Shader.PropertyToID("_GSCameraInvVP");
+        private static readonly int s_GSSceneDepthInvProjID = Shader.PropertyToID("_GSSceneDepthInvProj");
+        private static readonly int s_GSSceneDepthInvVPID = Shader.PropertyToID("_GSSceneDepthInvVP");
+        private static readonly int s_GSMsaaDepthTextureID = Shader.PropertyToID("_GSMsaaDepthTexture");
+        private static readonly int s_GSCameraPosID = Shader.PropertyToID("_GSCameraPos");
+        private static readonly int s_GSShadowDenoiseParamsID = Shader.PropertyToID("_GSShadowDenoiseParams");
+        private static readonly int s_GSDebugViewModeID = Shader.PropertyToID("_GSDebugViewMode");
+        private static readonly int s_GSShadowSourceRTID = Shader.PropertyToID("_GSShadowSourceRT");
+        private static readonly int s_ShadowMaskRTID = Shader.PropertyToID("_ShadowMaskRT");
+
+        private ComputeShader m_SplatUtilitiesCS;
+        private GraphicsBuffer m_LightViewDataBuffer;
+        private GraphicsBuffer m_SharedLightDataBuffer;
+        private GraphicsBuffer m_LightIndirectArgsBuffer;
+        private MaterialPropertyBlock m_ShadowMpb;
+        int m_ResetKernel, m_ViewKernel, m_SharedKernel;
+
+        // 프로파일러 마커
+        internal static readonly ProfilerMarker s_ProfCalcSharedData = new ProfilerMarker(ProfilerCategory.Render, "GaussianShadow.CalcSharedData", MarkerFlags.SampleGPU);
+        private static readonly ProfilerMarker[] s_ProfDrawFaceMarkers = new ProfilerMarker[6]
+        {
+            new ProfilerMarker(ProfilerCategory.Render, "GaussianShadow.DrawFace_PX", MarkerFlags.SampleGPU),
+            new ProfilerMarker(ProfilerCategory.Render, "GaussianShadow.DrawFace_NX", MarkerFlags.SampleGPU),
+            new ProfilerMarker(ProfilerCategory.Render, "GaussianShadow.DrawFace_PY", MarkerFlags.SampleGPU),
+            new ProfilerMarker(ProfilerCategory.Render, "GaussianShadow.DrawFace_NY", MarkerFlags.SampleGPU),
+            new ProfilerMarker(ProfilerCategory.Render, "GaussianShadow.DrawFace_PZ", MarkerFlags.SampleGPU),
+            new ProfilerMarker(ProfilerCategory.Render, "GaussianShadow.DrawFace_NZ", MarkerFlags.SampleGPU)
+        };
+
+        bool EnsureShadowCompute()
+        {
+            var cs = shadowUtilitiesOverride ? shadowUtilitiesOverride : GaussianSplatRenderingOptions.instance.csShadowUtilities;
+            if (!cs || !SystemInfo.supportsComputeShaders) return false;
+            if (m_SplatUtilitiesCS == cs) return true;
+            if (!cs.HasKernel("CSResetLightIndirectArgs") || !cs.HasKernel("CSCalcLightViewData") || !cs.HasKernel("CSCalcSharedLightData"))
+                return false;
+            m_ResetKernel = cs.FindKernel("CSResetLightIndirectArgs");
+            m_ViewKernel = cs.FindKernel("CSCalcLightViewData");
+            m_SharedKernel = cs.FindKernel("CSCalcSharedLightData");
+            m_SplatUtilitiesCS = cs;
+            MarkShadowsDirty();
+            return true;
+        }
+
+        void OnEnable()
+        {
+            if (!pointLight && !pointLightTransform && TryGetComponent<Light>(out var light) && light.type == LightType.Point)
+                pointLight = light;
+            MarkShadowsDirty();
+            GaussianSplatRenderSystem.instance.RegisterShadowRenderer(this);
+        }
+
+        void OnDisable()
+        {
+            GaussianSplatRenderSystem.instance.UnregisterShadowRenderer(this);
+            CleanupResources();
+        }
+
+        public void MarkShadowsDirty()
+        {
+            m_SharedDataDirty = true;
+            m_LightDirty = true;
+        }
+
+        void OnValidate()
+        {
+            if (shadowCubemapResolution < 16) shadowCubemapResolution = 16;
+            lightNearPlane = Mathf.Max(0.01f, lightNearPlane);
+            if (lightFarPlane <= lightNearPlane) lightFarPlane = lightNearPlane + 0.1f;
+            pcfFilterRadius = Mathf.Clamp(pcfFilterRadius, 0.0f, 4.0f);
+            shadowDistanceBiasScale = Mathf.Clamp(shadowDistanceBiasScale, 0.0f, 2.0f);
+            lightRange = Mathf.Max(0.1f, lightRange);
+            attenuationSoftening = Mathf.Max(0.01f, attenuationSoftening);
+            shadowMinOpacity = Mathf.Clamp(shadowMinOpacity, 0.01f, 0.9f);
+            shadowSolidOpacity = Mathf.Clamp(shadowSolidOpacity, 0.1f, 1.0f);
+            shadowBackfaceBias = Mathf.Clamp(shadowBackfaceBias, 0.0f, 1.5f);
+            shadowMaxBackfacePush = Mathf.Clamp(shadowMaxBackfacePush, 0.0f, 0.5f);
+            shadowMaxFloaterScale = Mathf.Max(0.0f, shadowMaxFloaterScale);
+            shadowMaxFloaterOpacity = Mathf.Clamp(shadowMaxFloaterOpacity, 0.0f, 1.0f);
+            shadowNormalBias = Mathf.Clamp(shadowNormalBias, 0.0f, 4.0f);
+            shadowVarianceBias = Mathf.Clamp(shadowVarianceBias, 0.0f, 4.0f);
+            lightRadius = Mathf.Max(0.001f, lightRadius);
+            denoiserDepthSigma = Mathf.Clamp(denoiserDepthSigma, 0.002f, 0.2f);
+            denoiserNormalPower = Mathf.Clamp(denoiserNormalPower, 1.0f, 64.0f);
+            bakedShadowPreserve = Mathf.Clamp(bakedShadowPreserve, 0.0f, 1.0f);
+            shadowFarFadeStart = Mathf.Clamp(shadowFarFadeStart, 0.5f, 0.99f);
+            meshShadowStrength = Mathf.Clamp(meshShadowStrength, 0.0f, 1.0f);
+            if (pointLight != null && pointLight.type != LightType.Point)
+                Debug.LogWarning($"[{nameof(GaussianSplatShadowRenderer)}] pointLight는 Point 타입이어야 합니다 (현재: {pointLight.type}).", this);
+        }
+
+        private float GetEffectiveNearPlane() => Mathf.Max(0.01f, lightNearPlane);
+
+        private float GetEffectiveFarPlane()
+        {
+            float rawFar = pointLight != null && syncUnityLightSettings ? pointLight.range : lightFarPlane;
+            return Mathf.Max(GetEffectiveNearPlane() + 0.01f, rawFar);
+        }
+
+        private float GetEffectiveAttenuationRange()
+        {
+            float rawRange = pointLight != null && syncUnityLightSettings ? pointLight.range : lightRange;
+            return Mathf.Max(GetEffectiveNearPlane() + 0.01f, rawRange);
+        }
+
+        internal bool IsRenderNeeded()
+        {
+            if (!HasValidLightSource || !HasValidSplatSources || !HasValidShadowCasterSetup || !CanAllocateShadowBuffers())
+            {
+                m_ShadowCubemapValid = false;
+                return false;
+            }
+            m_LightDirty |= HasLightViewChanged();
+            return m_LightDirty || !HasValidShadowCubemap || forceCubemapRenderForDebug;
+        }
+
+        public RenderTextureDescriptor GetShadowFaceDescriptor()
+        {
+            var desc = new RenderTextureDescriptor(shadowCubemapResolution, shadowCubemapResolution)
+            {
+                graphicsFormat = GraphicsFormat.None, // 컬러 버퍼 없음
+                depthStencilFormat = GraphicsFormat.D32_SFloat, // 32비트 부동소수점 뎁스
+                dimension = TextureDimension.Cube,
+                autoGenerateMips = false,
+                useMipMap = false,
+                msaaSamples = 1,
+                memoryless = RenderTextureMemoryless.None,
+                shadowSamplingMode = ShadowSamplingMode.None // 개별 2D 뎁스 RT는 보통 이 설정
+            };
+            return desc;
+        }
+
+        void DispatchSharedDataKernel(CommandBuffer cmd)
+        {
+            cmd.BeginSample(s_ProfCalcSharedData);
+
+            var cs = m_SplatUtilitiesCS;
+            cs.GetKernelThreadGroupSizes(m_SharedKernel, out uint groupSize, out _, out _);
+            cmd.SetComputeBufferParam(cs, m_SharedKernel, s_SharedLightDataOutputID, m_SharedLightDataBuffer);
+            cmd.SetComputeVectorParam(cs, s_ShadowFloaterParamsID, FloaterParams);
+            int offset = 0;
+            foreach (var gs in m_SplatRenderersScratch)
+            {
+                gs.SetShadowGeometryOnCS(cmd, cs, m_SharedKernel);
+                cmd.SetComputeIntParam(cs, GaussianSplatRenderer.Props.SplatOffset, offset);
+                cmd.SetComputeFloatParam(cs, GaussianSplatRenderer.Props.SplatScale, gs.m_SplatScale);
+                cmd.SetComputeFloatParam(cs, GaussianSplatRenderer.Props.SplatOpacityScale, gs.m_OpacityScale);
+                cmd.DispatchCompute(cs, m_SharedKernel, (gs.splatCount - 1) / (int)groupSize + 1, 1, 1);
+                offset += gs.splatCount;
+            }
+            cmd.EndSample(s_ProfCalcSharedData);
+        }
+
+        // URP Feature가 호출: 큐브맵 6개 면에 깊이 렌더링 명령 기록
+        internal Matrix4x4 GetLightViewMatrix(CubemapFace face) => GetLightViewMatrixForFace(face);
+
+        internal Matrix4x4 GetLightProjectionMatrix() =>
+            GL.GetGPUProjectionMatrix(Matrix4x4.Perspective(90f, 1.0f, GetEffectiveNearPlane(), GetEffectiveFarPlane()), true);
+
+        public void RenderShadowFacesURP(CommandBuffer cmd, RenderTexture shadowCubemap) =>
+            RenderShadowFaces(cmd, shadowCubemap, drawMeshCasters: false);
+
+        internal void RenderShadowFaces(CommandBuffer cmd, RenderTexture shadowCubemap, bool drawMeshCasters = true)
+        {
+            m_ShadowCubemapValid = false;
+            if (!HasValidLightSource || !HasValidSplatSources || !HasValidShadowCasterSetup || !CanAllocateShadowBuffers()) return;
+            if (shadowCubemap == null)
+            {
+                Debug.LogError("RenderShadowFacesURP: 큐브맵 RenderTexture가 준비되지 않았습니다.", this);
+                return;
+            }
+
+            m_SharedDataDirty |= HasSharedDataChanged();
+            EnsureGpuResourcesForCompute();
+            if (m_LightViewDataBuffer == null || !m_LightViewDataBuffer.IsValid() ||
+                m_SharedLightDataBuffer == null || !m_SharedLightDataBuffer.IsValid() ||
+                m_LightIndirectArgsBuffer == null || !m_LightIndirectArgsBuffer.IsValid())
+            {
+                Debug.LogError("RenderShadowFacesURP: GPU 버퍼가 준비되지 않았습니다.", this);
+                return;
+            }
+            EnsureShadowCasterMaterial(); // 머티리얼 확인
+            if (m_ShadowCasterMaterial == null)
+                return;
+
+            if (m_SharedDataDirty)
+                DispatchSharedDataKernel(cmd);
+
+            float near = GetEffectiveNearPlane();
+            float far = GetEffectiveFarPlane();
+            Matrix4x4 lightProjectionMatrix = GetLightProjectionMatrix();
+            var quadIdxBuf = GaussianSplatRenderSystem.instance.GetOrCreateQuadIndexBuffer();
+            var screenParams = new Vector4(shadowCubemapResolution, shadowCubemapResolution, 0, 0);
+
+            cmd.SetGlobalFloat(s_LightNearPlaneID_Main, near);
+            cmd.SetGlobalFloat(s_LightFarPlaneID_Main, far);
+            cmd.SetComputeBufferParam(m_SplatUtilitiesCS, m_ViewKernel, s_SharedLightDataInputID, m_SharedLightDataBuffer);
+            cmd.SetComputeBufferParam(m_SplatUtilitiesCS, m_ViewKernel, s_LightSplatViewDataOutputID, m_LightViewDataBuffer);
+            cmd.SetComputeBufferParam(m_SplatUtilitiesCS, m_ViewKernel, s_LightIndirectArgsID, m_LightIndirectArgsBuffer);
+            cmd.SetComputeFloatParam(m_SplatUtilitiesCS, s_ShadowMinOpacityID, shadowMinOpacity);
+            cmd.SetComputeFloatParam(m_SplatUtilitiesCS, s_ShadowAlphaCutoffID, shadowAlphaCutoff);
+            cmd.SetComputeMatrixParam(m_SplatUtilitiesCS, s_LightProjMatrixID, lightProjectionMatrix);
+            cmd.SetComputeVectorParam(m_SplatUtilitiesCS, s_LightScreenParamsID_Shadow, screenParams);
+
+            m_SplatUtilitiesCS.GetKernelThreadGroupSizes(m_ViewKernel, out uint gsX, out _, out _);
+            m_ShadowMpb ??= new MaterialPropertyBlock();
+            m_ShadowMpb.Clear();
+            m_ShadowMpb.SetVector(s_LightScreenParamsID_Shadow, screenParams);
+            m_ShadowMpb.SetBuffer(s_LightSplatViewDataOutputID, m_LightViewDataBuffer);
+            m_ShadowMpb.SetVector(s_ShadowCasterParamsID, CasterParams);
+            m_ShadowMpb.SetVector(s_LightZBufferParamsID_Main, ComputeZBufferParams(near, far));
+            m_ShadowMpb.SetFloat(s_LightNearPlaneID_Main, near);
+            m_ShadowMpb.SetFloat(s_LightFarPlaneID_Main, far);
+            m_ShadowMpb.SetFloat(s_ShadowAlphaCutoffID, shadowAlphaCutoff);
+
+            for (int i = 0; i < 6; ++i)
+            {
+                cmd.BeginSample(s_ProfDrawFaceMarkers[i]);
+                cmd.SetComputeBufferParam(m_SplatUtilitiesCS, m_ResetKernel, s_LightIndirectArgsID, m_LightIndirectArgsBuffer);
+                cmd.DispatchCompute(m_SplatUtilitiesCS, m_ResetKernel, 1, 1, 1);
+
+                CubemapFace face = (CubemapFace)i;
+                Matrix4x4 faceView = GetLightViewMatrix(face);
+                int offset = 0;
+                foreach (var gs in m_SplatRenderersScratch)
+                {
+                    var o2w = gs.transform.localToWorldMatrix;
+                    var modelView = faceView * o2w;
+                    float objectMaxScale = Mathf.Max(o2w.GetColumn(0).magnitude, Mathf.Max(o2w.GetColumn(1).magnitude, o2w.GetColumn(2).magnitude));
+                    cmd.SetComputeFloatParam(m_SplatUtilitiesCS, s_LightObjectMaxScaleID, objectMaxScale);
+                    cmd.SetComputeIntParam(m_SplatUtilitiesCS, GaussianSplatRenderer.Props.SplatCount, gs.splatCount);
+                    cmd.SetComputeIntParam(m_SplatUtilitiesCS, GaussianSplatRenderer.Props.SplatOffset, offset);
+                    cmd.SetComputeMatrixParam(m_SplatUtilitiesCS, s_LightMVPMatrixID, lightProjectionMatrix * modelView);
+                    cmd.SetComputeMatrixParam(m_SplatUtilitiesCS, s_LightModelViewMatrixID, modelView);
+                    cmd.DispatchCompute(m_SplatUtilitiesCS, m_ViewKernel, (gs.splatCount - 1) / (int)gsX + 1, 1, 1);
+                    offset += gs.splatCount;
+                }
+
+                cmd.SetRenderTarget(shadowCubemap, 0, face);
+                cmd.SetViewport(new Rect(0, 0, shadowCubemap.width, shadowCubemap.height));
+                cmd.ClearRenderTarget(true, false, Color.clear, 1.0f);
+                cmd.DrawProceduralIndirect(quadIdxBuf, Matrix4x4.identity, m_ShadowCasterMaterial, 0,
+                    MeshTopology.Triangles, m_LightIndirectArgsBuffer, 0, m_ShadowMpb);
+                cmd.EndSample(s_ProfDrawFaceMarkers[i]);
+            }
+
+            bool castMeshes = drawMeshCasters && enableMeshShadowCasting;
+            if (castMeshes)
+                CollectLightMeshCasters(EffectiveLightTransform.position, far, out m_MeshCasterHash);
+            if (castMeshes && m_MeshCasterScratch.Count > 0)
+            {
+                if (!m_SplatOnlyShadowCubemapRT || !m_SplatOnlyShadowCubemapRT.IsCreated() ||
+                    !m_SplatOnlyShadowCubemapRT.descriptor.Equals(shadowCubemap.descriptor))
+                {
+                    ReleaseSplatOnlyCubemap();
+                    m_SplatOnlyShadowCubemapRT = new RenderTexture(shadowCubemap.descriptor)
+                    {
+                        filterMode = FilterMode.Point, wrapMode = TextureWrapMode.Clamp,
+                        name = "GS_SplatOnlyShadowCubemap", hideFlags = HideFlags.HideAndDontSave
+                    };
+                    if (!m_SplatOnlyShadowCubemapRT.Create())
+                        return;
+                }
+                for (int face = 0; face < 6; ++face)
+                    cmd.CopyTexture(shadowCubemap, face, 0, m_SplatOnlyShadowCubemapRT, face, 0);
+            }
+            else
+                ReleaseSplatOnlyCubemap();
+
+            var meshShader = castMeshes && m_MeshCasterScratch.Count > 0 ? ResolveMeshShadowCasterShader() : null;
+            if (meshShader && (!m_MeshShadowCasterMaterial || m_MeshShadowCasterMaterial.shader != meshShader))
+            {
+                DestroyResource(m_MeshShadowCasterMaterial);
+                m_MeshShadowCasterMaterial = new Material(meshShader) { hideFlags = HideFlags.HideAndDontSave };
+            }
+            if (meshShader)
+            {
+                var rawLightProj = Matrix4x4.Perspective(90f, 1f, near, far);
+                bool isHdrp = false;
+#if GS_ENABLE_HDRP
+                isHdrp = GraphicsSettings.currentRenderPipeline is UnityEngine.Rendering.HighDefinition.HDRenderPipelineAsset;
+#endif
+                for (int i = 0; i < 6; ++i)
+                {
+                    var face = (CubemapFace)i;
+                    var view = GetLightViewMatrixForFace(face);
+                    cmd.SetRenderTarget(shadowCubemap, 0, face);
+                    cmd.SetViewport(new Rect(0, 0, shadowCubemap.width, shadowCubemap.height));
+                    cmd.SetViewProjectionMatrices(view, rawLightProj);
+                    foreach (var caster in m_MeshCasterScratch)
+                    {
+                        if (!caster) continue;
+                        var mesh = GetCasterMesh(caster);
+                        if (!mesh) continue;
+                        caster.GetSharedMaterials(m_MeshMaterialScratch);
+                        for (int sub = 0, count = mesh.subMeshCount; sub < count; ++sub)
+                        {
+                            var material = sub < m_MeshMaterialScratch.Count ? m_MeshMaterialScratch[sub] : null;
+                            if (material && material.renderQueue >= (int)RenderQueue.Transparent)
+                                continue;
+                            if (!IsAlphaClipped(material))
+                            {
+                                cmd.DrawRenderer(caster, m_MeshShadowCasterMaterial, sub, 0);
+                                continue;
+                            }
+
+                            // shortcut: HDRP cutouts need HDRP's per-face shader constants before using their native pass.
+                            if (isHdrp)
+                                continue;
+                            int shadowPass = material.FindPass("ShadowCaster");
+                            if (shadowPass < 0)
+                                continue;
+                            cmd.EnableShaderKeyword("_CASTING_PUNCTUAL_LIGHT_SHADOW");
+                            cmd.SetGlobalVector("_LightPosition", EffectiveLightTransform.position);
+                            cmd.SetGlobalVector("_ShadowBias", Vector4.zero);
+                            cmd.DrawRenderer(caster, material, sub, shadowPass);
+                            cmd.DisableShaderKeyword("_CASTING_PUNCTUAL_LIGHT_SHADOW");
+                        }
+                    }
+                }
+            }
+            m_SharedDataDirty = false;
+            m_LightDirty = false;
+            m_ShadowCubemapValid = true;
+            m_IdleFramesSinceBake = 0;
+            m_LastShadowFrame = Time.renderedFrameCount;
+            UpdatePreviousSettings(castMeshes);
+        }
+
+        internal void TickStaticBufferRelease()
+        {
+            if (!releaseTransientBuffersWhenStatic || forceCubemapRenderForDebug || !HasValidShadowCubemap ||
+                m_IdleFramesSinceBake >= kIdleFramesBeforeRelease || m_LastShadowFrame == Time.renderedFrameCount)
+                return;
+
+            m_LastShadowFrame = Time.renderedFrameCount;
+            if (++m_IdleFramesSinceBake >= kIdleFramesBeforeRelease)
+                CleanupTransientBuffers();
+        }
+
+        internal void SetGlobalShadowParameters(CommandBuffer cmd, bool normalizePhysicalIntensity = false)
+        {
+            if (!HasValidLightSource) return;
+            float near = GetEffectiveNearPlane();
+            float far = GetEffectiveFarPlane();
+
+            cmd.SetGlobalVector(s_PointLightPositionID_Main, EffectiveLightTransform.position);
+            cmd.SetGlobalFloat(s_ShadowBiasID_Main, shadowBias);
+            cmd.SetGlobalFloat(s_LightFarPlaneID_Main, far);
+            cmd.SetGlobalFloat(s_LightNearPlaneID_Main, near);
+
+            cmd.SetGlobalFloat(s_LightBrightnessID_Main, lightBrightness);
+            cmd.SetGlobalFloat(s_ShadowBrightnessID_Main, shadowBrightness);
+
+            float pcfRadius = shadowSoftnessQuality == ShadowSoftnessQuality.Hard ? 0.0f : Mathf.Max(0.0f, pcfFilterRadius);
+            cmd.SetGlobalVector(s_ShadowPcfParamsID_Main, new Vector4(pcfRadius,
+                1.0f / Mathf.Max(16, shadowCubemapResolution), Mathf.Max(0.0f, shadowDistanceBiasScale), (float)shadowSoftnessQuality));
+
+            Color directLight = Color.white * lightBrightness;
+            if (pointLight != null && syncUnityLightSettings)
+            {
+                // pointLight.color is sRGB (gamma), while CorrelatedColorTemperatureToRGB returns linear RGB.
+                Color lightColor = useLinearLighting ? pointLight.color.linear : pointLight.color;
+                if (pointLight.useColorTemperature)
+                {
+                    Color cctLinear = Mathf.CorrelatedColorTemperatureToRGB(pointLight.colorTemperature);
+                    lightColor *= useLinearLighting ? cctLinear : cctLinear.gamma;
+                }
+                float intensity = normalizePhysicalIntensity && pointLight.intensity > 50f ? 1f : Mathf.Max(0f, pointLight.intensity);
+                directLight = lightColor * (intensity * lightBrightness);
+            }
+            cmd.SetGlobalVector(s_PointLightColorID_Main,
+                new Vector4(directLight.r, directLight.g, directLight.b, useLinearLighting ? 1.0f : 0.0f));
+
+            float range = GetEffectiveAttenuationRange();
+            float inverseRangeSquared = enableDistanceAttenuation ? 1.0f / (range * range) : 0.0f;
+            float softeningSquared = Mathf.Max(1e-4f, attenuationSoftening * attenuationSoftening);
+            cmd.SetGlobalVector(s_PointLightAttenParamsID_Main, new Vector4(inverseRangeSquared, softeningSquared, shadowFarFadeStart, 0.0f));
+
+            cmd.SetGlobalInteger(GaussianSplatRenderer.Props.ShadowEnabled, 1);
+            cmd.SetGlobalInteger(s_ShadowBackendModeID, 0); // Quantile transmittance is reserved for Phase 4.
+            cmd.SetGlobalVector(s_GSDepthFilterParamsID, new Vector4(receiverDepthAlphaCutoff, receiverDepthAlphaPower, 0f, 0f));
+            cmd.SetGlobalVector(s_ShadowReceiverParamsID, new Vector4(shadowNormalBias, shadowVarianceBias, enablePCSS ? 1f : 0f, lightRadius));
+            Color tint = shadowTintColor.linear;
+            cmd.SetGlobalVector(s_ShadowTintColorID, new Vector4(tint.r, tint.g, tint.b, bakedShadowPreserve));
+            cmd.SetGlobalVector(s_LightZBufferParamsID_Main, ComputeZBufferParams(near, far));
+        }
+
+        internal static Vector4 ComputeSoftDepthOrthoParams(Camera cam) =>
+            new Vector4(cam.orthographic ? 1f : 0f, cam.nearClipPlane, cam.farClipPlane, 0f);
+
+        internal static Vector4 ComputeZBufferParams(float near, float far)
+        {
+            float ratio = far / near;
+            float x = SystemInfo.usesReversedZBuffer ? ratio - 1f : 1f - ratio;
+            float y = SystemInfo.usesReversedZBuffer ? 1f : ratio;
+            return new Vector4(x, y, x / far, y / far);
+        }
+
+        internal Material GetOrCreateDeferredShadowMaterial()
+        {
+            var shader = ResolveDeferredShadowShader();
+            if (m_DeferredShadowMaterial && m_DeferredShadowMaterial.shader != shader)
+                DestroyDeferredShadowMaterial();
+            if (!m_DeferredShadowMaterial && shader)
+                m_DeferredShadowMaterial = new Material(shader) { hideFlags = HideFlags.HideAndDontSave };
+            return m_DeferredShadowMaterial;
+        }
+
+        private static void DestroyResource(Object resource)
+        {
+            if (!resource) return;
+            if (Application.isPlaying) Destroy(resource);
+            else DestroyImmediate(resource);
+        }
+
+        private void DestroyDeferredShadowMaterial()
+        {
+            DestroyResource(m_DeferredShadowMaterial);
+            m_DeferredShadowMaterial = null;
+        }
+
+        internal bool DispatchResolveMsaaDepth(CommandBuffer cmd, RenderTargetIdentifier msaaDepthRT,
+            RenderTargetIdentifier resolvedDepthRT, Vector2Int size)
+        {
+            var mat = GetOrCreateDeferredShadowMaterial();
+            if (!mat)
+                return false;
+            cmd.SetGlobalTexture(s_GSMsaaDepthTextureID, msaaDepthRT);
+            cmd.SetRenderTarget(resolvedDepthRT);
+            cmd.SetViewport(new Rect(0, 0, size.x, size.y));
+            cmd.DrawProcedural(Matrix4x4.identity, mat, 6, MeshTopology.Triangles, 3, 1);
+            return true;
+        }
+
+        internal bool DispatchDeferredShadowPasses(CommandBuffer cmd, Camera cam, Matrix4x4 viewMatrix, Matrix4x4 gpuProjMatrix,
+            RenderTargetIdentifier splatRT, RenderTargetIdentifier depthRT, RenderTargetIdentifier shadowMaskRT,
+            RenderTargetIdentifier shadowTempRT, RenderTargetIdentifier fullResShadowMaskRT, RenderTargetIdentifier targetColorRT,
+            RenderTargetIdentifier cameraDepthRT, Vector2 depthRtScale, Vector2Int viewportSize, Vector2 shadowMaskScale, Vector2Int shadowMaskSize,
+            bool allowMeshReceive = true, Vector2Int? targetViewportSize = null, Matrix4x4? sceneDepthProjMatrix = null)
+        {
+            var mat = GetOrCreateDeferredShadowMaterial();
+            if (!mat)
+            {
+                GaussianSplatRenderSystem.instance.SetShadowDisabledGlobals(cmd);
+                return false;
+            }
+            var cameraToWorld = viewMatrix.inverse;
+            Vector3 pos = cameraToWorld.GetColumn(3);
+            var effectiveSceneProj = sceneDepthProjMatrix ?? gpuProjMatrix;
+            var finalViewport = targetViewportSize ?? viewportSize;
+            cmd.SetGlobalTexture(GaussianSplatRenderer.Props.GaussianSplatRT, splatRT);
+            cmd.SetGlobalTexture(s_GaussianDepthRTID, depthRT);
+            if (allowMeshReceive && enableMeshShadowReceiving)
+                cmd.SetGlobalTexture(s_GSCameraDepthTextureID, cameraDepthRT);
+            cmd.SetGlobalVector(s_GSDepthRTScaleID, new Vector4(depthRtScale.x, depthRtScale.y, viewportSize.x, viewportSize.y));
+            cmd.SetGlobalVector(s_GSShadowMaskScaleID, new Vector4(shadowMaskScale.x, shadowMaskScale.y, shadowMaskSize.x, shadowMaskSize.y));
+            cmd.SetGlobalMatrix(s_GSCameraInvProjID, gpuProjMatrix.inverse);
+            cmd.SetGlobalMatrix(s_GSCameraToWorldID, cameraToWorld);
+            cmd.SetGlobalMatrix(s_GSCameraInvVPID, (gpuProjMatrix * viewMatrix).inverse);
+            cmd.SetGlobalMatrix(s_GSSceneDepthInvProjID, effectiveSceneProj.inverse);
+            cmd.SetGlobalMatrix(s_GSSceneDepthInvVPID, (effectiveSceneProj * viewMatrix).inverse);
+            cmd.SetGlobalVector(s_GSCameraPosID, new Vector4(pos.x, pos.y, pos.z, cam.orthographic ? 1f : 0f));
+            cmd.SetGlobalVector(s_GSShadowDenoiseParamsID, new Vector4(denoiserDepthSigma, denoiserNormalPower, meshShadowStrength, 0f));
+            cmd.SetGlobalInteger(s_GSDebugViewModeID, (int)debugViewMode);
+
+            void DrawPass(int pass, RenderTargetIdentifier target, Vector2Int size)
+            {
+                cmd.SetRenderTarget(target);
+                cmd.SetViewport(new Rect(0, 0, size.x, size.y));
+                cmd.DrawProcedural(Matrix4x4.identity, mat, pass, MeshTopology.Triangles, 3, 1);
+            }
+
+            DrawPass(0, shadowMaskRT, shadowMaskSize);
+            if (enableDenoiser && debugViewMode != ShadowDebugViewMode.RawShadow)
+            {
+                cmd.SetGlobalTexture(s_GSShadowSourceRTID, shadowMaskRT);
+                DrawPass(1, shadowTempRT, shadowMaskSize);
+                cmd.SetGlobalTexture(s_GSShadowSourceRTID, shadowTempRT);
+                DrawPass(2, shadowMaskRT, shadowMaskSize);
+            }
+            if (halfResShadow && shadowMaskSize != viewportSize)
+            {
+                cmd.SetGlobalTexture(s_GSShadowSourceRTID, shadowMaskRT);
+                DrawPass(3, fullResShadowMaskRT, viewportSize);
+                cmd.SetGlobalTexture(s_ShadowMaskRTID, fullResShadowMaskRT);
+            }
+            else cmd.SetGlobalTexture(s_ShadowMaskRTID, shadowMaskRT);
+
+            if (debugViewMode != ShadowDebugViewMode.None)
+            {
+                cmd.SetGlobalVector(CompositeViewportId, new Vector4(finalViewport.x, finalViewport.y, viewportSize.x, viewportSize.y));
+                DrawPass(5, targetColorRT, finalViewport);
+                cmd.SetGlobalVector(CompositeViewportId, Vector4.zero);
+                return true;
+            }
+            if (allowMeshReceive && enableMeshShadowReceiving && meshShadowStrength > 1e-4f)
+                DrawPass(4, targetColorRT, viewportSize);
+            return false;
+        }
+
+        static (int, int, GraphicsBuffer, GraphicsBuffer, float, float) GeometryState(GaussianSplatRenderer gs) =>
+            (gs.GetInstanceID(), gs.splatCount, gs.GpuPosData, gs.GpuOtherData, gs.m_SplatScale, gs.m_OpacityScale);
+
+        private bool HasSharedDataChanged()
+        {
+            if (m_TotalSplats != m_PreviousSplatCount || m_PreviousGeometry.Count != m_SplatRenderersScratch.Count ||
+                !FloaterParams.Equals(m_PreviousFloaterParams))
+                return true;
+            for (int i = 0; i < m_PreviousGeometry.Count; i++)
+                if (m_PreviousGeometry[i] != GeometryState(m_SplatRenderersScratch[i]))
+                    return true;
+            return false;
+        }
+
+        private static Mesh GetCasterMesh(Renderer renderer)
+        {
+            if (renderer is SkinnedMeshRenderer skinned) return skinned.sharedMesh;
+            return renderer.TryGetComponent<MeshFilter>(out var filter) ? filter.sharedMesh : null;
+        }
+
+        private static bool IsAlphaClipped(Material material) => material &&
+            (material.renderQueue >= (int)RenderQueue.AlphaTest || material.IsKeywordEnabled("_ALPHATEST_ON") ||
+             (material.HasProperty("_AlphaClip") && material.GetFloat("_AlphaClip") > 0.5f) ||
+             (material.HasProperty("_AlphaCutoffEnable") && material.GetFloat("_AlphaCutoffEnable") > 0.5f));
+
+        private void CollectLightMeshCasters(Vector3 lightPos, float far, out int stateHash)
+        {
+            m_MeshCasterScratch.Clear();
+            var lightBounds = new Bounds(lightPos, Vector3.one * (far * 2f));
+            stateHash = 0;
+            foreach (var caster in Object.FindObjectsByType<Renderer>(FindObjectsSortMode.None))
+            {
+                if (!(caster is MeshRenderer or SkinnedMeshRenderer) || !caster.enabled || !caster.gameObject.activeInHierarchy ||
+                    caster.shadowCastingMode == ShadowCastingMode.Off || (meshShadowCasterLayers.value & (1 << caster.gameObject.layer)) == 0 ||
+                    !caster.bounds.Intersects(lightBounds)) continue;
+                var mesh = GetCasterMesh(caster);
+                if (!mesh) continue;
+                m_MeshCasterScratch.Add(caster);
+                caster.GetSharedMaterials(m_MeshMaterialScratch);
+                var materialHash = new System.HashCode();
+                foreach (var material in m_MeshMaterialScratch)
+                {
+                    if (material)
+                    {
+                        bool alphaClip = IsAlphaClipped(material);
+                        materialHash.Add(System.HashCode.Combine(material.GetInstanceID(), material.shader, material.renderQueue, alphaClip));
+                        if (alphaClip && material.HasProperty("_Cutoff"))
+                            materialHash.Add(material.GetFloat("_Cutoff"));
+                        if (alphaClip && material.HasProperty("_AlphaCutoff"))
+                            materialHash.Add(material.GetFloat("_AlphaCutoff"));
+                    }
+                    else
+                        materialHash.Add(0);
+                }
+                // Unsorted scene queries can return static casters in a different order.
+                stateHash = unchecked(stateHash + System.HashCode.Combine(caster.GetInstanceID(), caster.transform.localToWorldMatrix,
+                    caster.bounds, caster.shadowCastingMode, mesh.GetInstanceID(), mesh.subMeshCount,
+                    caster is SkinnedMeshRenderer ? Time.frameCount : 0, materialHash.ToHashCode()));
+            }
+        }
+
+        private bool HasLightViewChanged()
+        {
+            if (enableMeshShadowCasting)
+            {
+                CollectLightMeshCasters(EffectiveLightTransform.position, GetEffectiveFarPlane(), out m_MeshCasterHash);
+                bool hasSplatOnlyCopy = m_SplatOnlyShadowCubemapRT && m_SplatOnlyShadowCubemapRT.IsCreated();
+                bool needSplatOnlyCopy = m_MeshCasterScratch.Count > 0;
+                var bakedShader = m_MeshShadowCasterMaterial ? m_MeshShadowCasterMaterial.shader : null;
+                if (m_PreviousMeshCasterHash != m_MeshCasterHash || needSplatOnlyCopy != hasSplatOnlyCopy ||
+                    (m_MeshCasterScratch.Count > 0 && ResolveMeshShadowCasterShader() != bakedShader))
+                    return true;
+            }
+            if (HasSharedDataChanged()) return true;
+            for (int i = 0; i < m_PreviousMatrices.Count; i++)
+                if (!m_PreviousMatrices[i].Equals(m_SplatRenderersScratch[i].transform.localToWorldMatrix))
+                    return true;
+            return !CasterParams.Equals(m_PreviousCasterParams) ||
+                   enableMeshShadowCasting != m_PreviousMeshCasting || meshShadowCasterLayers.value != m_PreviousCasterLayers.value ||
+                   m_PreviousLightPosition != EffectiveLightTransform.position ||
+                   m_PreviousResolution != shadowCubemapResolution ||
+                   m_PreviousNear != GetEffectiveNearPlane() ||
+                   m_PreviousFar != GetEffectiveFarPlane() ||
+                   m_PreviousAlpha != shadowAlphaCutoff ||
+                   m_ShadowCasterMaterial == null || m_ShadowCasterMaterial.shader != ResolveShadowCasterShader();
+        }
+
+        private void UpdatePreviousSettings(bool castMeshes)
+        {
+            m_PreviousLightPosition = EffectiveLightTransform.position;
+            m_PreviousResolution = shadowCubemapResolution;
+            m_PreviousNear = GetEffectiveNearPlane();
+            m_PreviousFar = GetEffectiveFarPlane();
+            m_PreviousCasterParams = CasterParams;
+            m_PreviousFloaterParams = FloaterParams;
+            m_PreviousMeshCasterHash = m_MeshCasterHash;
+            m_PreviousMeshCasting = castMeshes;
+            m_PreviousCasterLayers = meshShadowCasterLayers;
+            m_PreviousAlpha = shadowAlphaCutoff;
+            m_PreviousSplatCount = m_TotalSplats;
+            m_PreviousGeometry.Clear();
+            m_PreviousMatrices.Clear();
+            foreach (var gs in m_SplatRenderersScratch)
+            {
+                m_PreviousGeometry.Add(GeometryState(gs));
+                m_PreviousMatrices.Add(gs.transform.localToWorldMatrix);
+            }
+        }
+
+        private void EnsureShadowCasterMaterial()
+        {
+            var shader = ResolveShadowCasterShader();
+            if (!shader) {
+                Debug.LogError($"[{nameof(GaussianSplatShadowRenderer)}] ShadowCasterShader가 할당되지 않았습니다.", this);
+                enabled = false; // 또는 적절한 예외 처리
+                return;
+            }
+            if (!m_ShadowCasterMaterial || m_ShadowCasterMaterial.shader != shader)
+            {
+                DestroyResource(m_ShadowCasterMaterial);
+                m_ShadowCasterMaterial = new Material(shader) {
+                    name = $"ShadowCasterSplat_Mat_{gameObject.GetInstanceID()}",
+                    hideFlags = HideFlags.HideAndDontSave // 씬에 저장되지 않도록
+                };
+            }
+        }
+
+        private void EnsureGpuResourcesForCompute()
+        {
+            int splatCount = m_TotalSplats;
+            if (splatCount == 0) return;
+
+            if (m_LightViewDataBuffer == null || !m_LightViewDataBuffer.IsValid() || m_LightViewDataBuffer.count != splatCount)
+            {
+                CleanupLightViewBuffer();
+                m_LightViewDataBuffer = new GraphicsBuffer(GraphicsBuffer.Target.Structured, splatCount, kLightViewDataStride) { name = "LightViewDataBuffer_GSSR" };
+            }
+
+            if (m_SharedLightDataBuffer == null || !m_SharedLightDataBuffer.IsValid() || m_SharedLightDataBuffer.count != splatCount)
+            {
+                CleanupSharedLightBuffer();
+                m_SharedLightDataBuffer = new GraphicsBuffer(GraphicsBuffer.Target.Structured, splatCount, kSharedLightDataStride) { name = "SharedLightDataBuffer_GSSR" };
+                m_SharedDataDirty = true;
+            }
+
+            if (m_LightIndirectArgsBuffer == null || !m_LightIndirectArgsBuffer.IsValid())
+            {
+                m_LightIndirectArgsBuffer?.Dispose();
+                m_LightIndirectArgsBuffer = new GraphicsBuffer(GraphicsBuffer.Target.IndirectArguments | GraphicsBuffer.Target.Structured, 5, sizeof(uint))
+                    { name = "LightIndirectArgs_GSSR" };
+            }
+        }
+
+        // UNITY_MATRIX_V 대체
+        // Camera.worldToCameraMatrix는 카메라의 전방이 -Z축이 되는 OpenGL 표준 규칙을 따름
+        // https://discussions.unity.com/t/unity-custom-camera-view-matrix-in-shader/533800/5
+        private Matrix4x4 GetLightViewMatrixForFace(CubemapFace face)
+        {
+            if (!HasValidLightSource) return Matrix4x4.identity;
+            Vector3 right, up, forward;
+
+            // Unity 큐브맵 렌더링 표준 좌표계 기준
+            switch (face)
+            {
+                case CubemapFace.PositiveX: // +X
+                    forward = Vector3.right;
+                    up      = Vector3.down;
+                    right   = Vector3.back;
+                    break;
+                case CubemapFace.NegativeX: // -X
+                    forward = Vector3.left;
+                    up      = Vector3.down;
+                    right   = Vector3.forward;
+                    break;
+                case CubemapFace.PositiveY: // +Y
+                    forward = Vector3.up;
+                    up      = Vector3.forward;
+                    right   = Vector3.right;
+                    break;
+                case CubemapFace.NegativeY: // -Y
+                    forward = Vector3.down;
+                    up      = Vector3.back;
+                    right   = Vector3.right;
+                    break;
+                case CubemapFace.PositiveZ: // +Z
+                    forward = Vector3.forward;
+                    up      = Vector3.down;
+                    right   = Vector3.right;
+                    break;
+                case CubemapFace.NegativeZ: // -Z
+                    forward = Vector3.back;
+                    up      = Vector3.down;
+                    right   = Vector3.left;
+                    break;
+                default:
+                    return Matrix4x4.identity;
+            }
+
+            // UNITY_MATRIX_V와 동일한 구조의 View Matrix를 직접 계산
+            Vector3 pos = EffectiveLightTransform.position;
+            Matrix4x4 matrix = new Matrix4x4();
+
+            // Rotation part (좌표축 변환)
+            // m20 : Unity/OpenGL은 -Z를 바라보므로 forward에 - 붙임
+            matrix.m00 = right.x;    matrix.m01 = right.y;    matrix.m02 = right.z;
+            matrix.m10 = up.x;       matrix.m11 = up.y;       matrix.m12 = up.z;
+            matrix.m20 = -forward.x; matrix.m21 = -forward.y; matrix.m22 = -forward.z;
+
+            // Translation part (원점 이동)
+            matrix.m03 = -Vector3.Dot(right, pos);
+            matrix.m13 = -Vector3.Dot(up, pos);
+            matrix.m23 = Vector3.Dot(forward, pos); // -(-forward.dot(pos)) 이므로 +가 됨
+
+            matrix.m33 = 1.0f;
+
+            return matrix;
+        }
+
+        private void CleanupResources()
+        {
+            DestroyDeferredShadowMaterial();
+            DestroyResource(m_MeshShadowCasterMaterial);
+            m_MeshShadowCasterMaterial = null;
+            m_SplatRenderersScratch.Clear();
+            m_PreviousGeometry.Clear();
+            m_PreviousMatrices.Clear();
+            m_MeshCasterScratch.Clear();
+            m_MeshMaterialScratch.Clear();
+            CleanupShadowCubemap();
+            CleanupTransientBuffers();
+
+            DestroyResource(m_ShadowCasterMaterial);
+            m_ShadowCasterMaterial = null;
+        }
+
+        internal Texture GetSplatOnlyShadowCubemap(RenderTexture combinedCubemap) =>
+            enableMeshShadowCasting && m_SplatOnlyShadowCubemapRT && m_SplatOnlyShadowCubemapRT.IsCreated()
+                ? m_SplatOnlyShadowCubemapRT : combinedCubemap;
+
+        private void ReleaseSplatOnlyCubemap()
+        {
+            if (!m_SplatOnlyShadowCubemapRT) return;
+            m_SplatOnlyShadowCubemapRT.Release();
+            DestroyResource(m_SplatOnlyShadowCubemapRT);
+            m_SplatOnlyShadowCubemapRT = null;
+        }
+
+        private void CleanupShadowCubemap()
+        {
+            ReleaseSplatOnlyCubemap();
+            if (m_ShadowCubemapRT != null)
+            {
+                if (m_ShadowCubemapRT.IsCreated())
+                {
+                    m_ShadowCubemapRT.Release();
+                }
+                DestroyResource(m_ShadowCubemapRT);
+                m_ShadowCubemapRT = null;
+            }
+            m_ShadowCubemapValid = false;
+        }
+        internal RenderTexture GetOrCreateShadowCubemap()
+        {
+            var desc = GetShadowFaceDescriptor();
+            bool needsRecreate = m_ShadowCubemapRT == null ||
+                                 !m_ShadowCubemapRT.IsCreated() ||
+                                 m_ShadowCubemapRT.width != desc.width ||
+                                 m_ShadowCubemapRT.height != desc.height ||
+                                 m_ShadowCubemapRT.graphicsFormat != desc.graphicsFormat ||
+                                 m_ShadowCubemapRT.depthStencilFormat != desc.depthStencilFormat;
+            if (needsRecreate)
+            {
+                CleanupShadowCubemap();
+                m_ShadowCubemapRT = new RenderTexture(desc)
+                {
+                    filterMode = FilterMode.Point,
+                    wrapMode = TextureWrapMode.Clamp,
+                    name = $"ShadowCubemap_{gameObject.GetInstanceID()}",
+                    hideFlags = HideFlags.HideAndDontSave
+                };
+                if (!m_ShadowCubemapRT.Create())
+                {
+                    Debug.LogError($"[{nameof(GaussianSplatShadowRenderer)}] 큐브맵 RenderTexture 생성에 실패했습니다.", this);
+                    CleanupShadowCubemap();
+                    return null;
+                }
+                m_ShadowCubemapValid = false;
+            }
+            return m_ShadowCubemapRT;
+        }
+        internal bool HasValidShadowCubemap => m_ShadowCubemapValid && m_ShadowCubemapRT != null && m_ShadowCubemapRT.IsCreated();
+
+        private void CleanupTransientBuffers()
+        {
+            m_ShadowMpb?.Clear();
+            CleanupLightViewBuffer();
+            CleanupSharedLightBuffer();
+            m_LightIndirectArgsBuffer?.Dispose();
+            m_LightIndirectArgsBuffer = null;
+            m_SharedDataDirty = true;
+        }
+
+        private void CleanupLightViewBuffer()
+        {
+            m_LightViewDataBuffer?.Dispose();
+            m_LightViewDataBuffer = null;
+        }
+
+        private void CleanupSharedLightBuffer()
+        {
+            m_SharedLightDataBuffer?.Dispose();
+            m_SharedLightDataBuffer = null;
+        }
+
+#if UNITY_EDITOR
+        private void OnDrawGizmos()
+        {
+            if (!showShadowGizmos || !HasValidLightSource)
+                return;
+
+            var lightTr = EffectiveLightTransform;
+            var activeGo = UnityEditor.Selection.activeGameObject;
+            bool isSelected = activeGo == gameObject || (lightTr != null && activeGo == lightTr.gameObject);
+            if (!isSelected)
+                return;
+
+            Vector3 pos = lightTr.position;
+            float near = GetEffectiveNearPlane();
+            float far = GetEffectiveFarPlane();
+
+            Color prevColor = Gizmos.color;
+            Matrix4x4 prevMatrix = Gizmos.matrix;
+            Gizmos.matrix = Matrix4x4.identity;
+
+            // Light center marker
+            Color lightTint = (pointLight != null && syncUnityLightSettings) ? pointLight.color : Color.yellow;
+            lightTint.a = 0.9f;
+            Gizmos.color = lightTint;
+            Gizmos.DrawWireSphere(pos, Mathf.Min(0.15f, near * 0.25f));
+
+            // Cubemap axis indicators (+X red, +Y green, +Z blue)
+            float axisLen = Mathf.Max(0.25f, near * 0.6f);
+            Gizmos.color = new Color(1.0f, 0.3f, 0.3f, 0.85f);
+            Gizmos.DrawLine(pos, pos + Vector3.right * axisLen);
+            Gizmos.color = new Color(0.3f, 1.0f, 0.3f, 0.85f);
+            Gizmos.DrawLine(pos, pos + Vector3.up * axisLen);
+            Gizmos.color = new Color(0.3f, 0.6f, 1.0f, 0.85f);
+            Gizmos.DrawLine(pos, pos + Vector3.forward * axisLen);
+
+            // Exact L-infinity cubemap Near/Far clip bounds
+            Gizmos.color = new Color(0.2f, 0.9f, 1.0f, 0.75f);
+            Gizmos.DrawWireCube(pos, Vector3.one * (near * 2.0f));
+
+            Gizmos.color = new Color(1.0f, 0.85f, 0.2f, 0.35f);
+            Gizmos.DrawWireCube(pos, Vector3.one * (far * 2.0f));
+
+            // Spherical L2 distance attenuation range
+            if (enableDistanceAttenuation)
+            {
+                float attenRange = GetEffectiveAttenuationRange();
+                Gizmos.color = new Color(1.0f, 0.55f, 0.15f, 0.6f);
+                Gizmos.DrawWireSphere(pos, attenRange);
+            }
+
+            Gizmos.matrix = prevMatrix;
+            Gizmos.color = prevColor;
+        }
+#endif
+    }
+}
