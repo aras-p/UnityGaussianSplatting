@@ -21,6 +21,43 @@ float3x3 CalcMatrixFromRotationScale(float4 rot, float3 scale)
     return mul(mr, ms);
 }
 
+void CalcEllipsoidDepthPlane(float3 localPos, float4 rot, float3 scaledLocalSize, float4x4 matMV, float4x4 matP,
+    out float2 depthGrad, out float raySigma)
+{
+    depthGrad = 0.0f;
+    raySigma = 0.002f;
+    float3x3 mv = (float3x3)matMV;
+    float3 c0 = cross(mv[1], mv[2]);
+    float3 c1 = cross(mv[2], mv[0]);
+    float3 c2 = cross(mv[0], mv[1]);
+    float det = dot(mv[0], c0);
+    if (abs(det) < 1e-12f)
+        return;
+
+    float3x3 invMV = transpose(float3x3(c0, c1, c2)) * rcp(det);
+    float3x3 rotation = CalcMatrixFromRotationScale(rot, float3(1.0f, 1.0f, 1.0f));
+    float3x3 B = mul(transpose(rotation), invMV);
+    float3 invSize = rcp(max(abs(scaledLocalSize), 0.002f));
+    B[0] *= invSize.x;
+    B[1] *= invSize.y;
+    B[2] *= invSize.z;
+
+    float3 viewPos = mul(matMV, float4(localPos, 1.0f)).xyz;
+    float t0 = max(-viewPos.z, 1e-4f);
+    bool perspective = abs(matP._m33) < 0.5f;
+    float3 ray = float3(perspective ? viewPos.xy / t0 : float2(0.0f, 0.0f), -1.0f);
+    float3 b = mul(B, ray);
+    float q = max(dot(b, b), 1e-12f);
+    float2 gradient = -float2(dot(B._m00_m10_m20, b), dot(B._m01_m11_m21, b));
+    depthGrad = gradient * ((perspective ? t0 : 1.0f) / q) / float2(matP._m00, matP._m11);
+    raySigma = rsqrt(q);
+
+    if (any(!isfinite(depthGrad)))
+        depthGrad = 0.0f;
+    if (!isfinite(raySigma))
+        raySigma = 0.002f;
+}
+
 void CalcCovariance3D(float3x3 rotMat, out float3 sigma0, out float3 sigma1)
 {
     float3x3 sig = mul(rotMat, transpose(rotMat));
@@ -31,40 +68,32 @@ void CalcCovariance3D(float3x3 rotMat, out float3 sigma0, out float3 sigma1)
 // from "EWA Splatting" (Zwicker et al 2002) eq. 31
 float3 CalcCovariance2D(float3 worldPos, float3 cov3d0, float3 cov3d1, float4x4 matrixV, float4x4 matrixP, float4 screenParams)
 {
-    float4x4 viewMatrix = matrixV;
-    float focal = screenParams.x * matrixP._m00 / 2;
-
-    bool isOrthographic = matrixP._m33 == 1.0;
+    float focalX = screenParams.x * matrixP._m00 * 0.5f;
+    // DecomposeCovariance flips the eigenvector's Y component.
+    float focalY = screenParams.y * (-matrixP._m11) * 0.5f;
     float3x3 J;
-    if (isOrthographic)
+    if (abs(matrixP._m33) < 0.5f)
     {
+        float3 viewPos = mul(matrixV, float4(worldPos, 1)).xyz;
+        // Bound the perspective Jacobian for splats near the edge of the view.
+        float tanFovX = rcp(abs(matrixP._m00));
+        float tanFovY = rcp(abs(matrixP._m11));
+        float limX = 1.3f * tanFovX;
+        float limY = 1.3f * tanFovY;
+        viewPos.x = clamp(viewPos.x / viewPos.z, -limX, limX) * viewPos.z;
+        viewPos.y = clamp(viewPos.y / viewPos.z, -limY, limY) * viewPos.z;
+
         J = float3x3(
-            focal, 0, 0,
-            0, focal, 0,
+            focalX / viewPos.z, 0, -(focalX * viewPos.x) / (viewPos.z * viewPos.z),
+            0, focalY / viewPos.z, -(focalY * viewPos.y) / (viewPos.z * viewPos.z),
             0, 0, 0
         );
     }
     else
     {
-        float3 viewPos = mul(viewMatrix, float4(worldPos, 1)).xyz;
-
-        // this is needed in order for splats that are visible in view but clipped "quite a lot" to work
-        float aspect = matrixP._m00 / matrixP._m11;
-        float tanFovX = rcp(matrixP._m00);
-        float tanFovY = rcp(matrixP._m11 * aspect);
-        float limX = 1.3 * tanFovX;
-        float limY = 1.3 * tanFovY;
-        viewPos.x = clamp(viewPos.x / viewPos.z, -limX, limX) * viewPos.z;
-        viewPos.y = clamp(viewPos.y / viewPos.z, -limY, limY) * viewPos.z;
-
-        J = float3x3(
-            focal / viewPos.z, 0, -(focal * viewPos.x) / (viewPos.z * viewPos.z),
-            0, focal / viewPos.z, -(focal * viewPos.y) / (viewPos.z * viewPos.z),
-            0, 0, 0
-        );
+        J = float3x3(focalX, 0, 0, 0, focalY, 0, 0, 0, 0);
     }
-    
-    float3x3 W = (float3x3)viewMatrix;
+    float3x3 W = (float3x3)matrixV;
     float3x3 T = mul(J, W);
     float3x3 V = float3x3(
         cov3d0.x, cov3d0.y, cov3d0.z,
@@ -239,10 +268,36 @@ SplatData LoadSplatData(uint idx)
 
 struct SplatViewData
 {
-    float3 pos; // NDC center; +infinity in x marks a culled splat
-    uint axis1, axis2; // each axis is FP16 .x in low bits, .y in high bits
-    uint2 color; // 4xFP16
+    float3 pos;       // @0  NDC center; +infinity in x marks a culled splat
+    uint axis1, axis2;// @12, @16 FP16 packed axes
+    uint2 color;      // @20 4xFP16
+    float eyeDepth;   // @28 positive view-space linear eye depth (-viewPos.z)
+    float2 depthGrad; // @32 eye-depth delta per clip-NDC offset (g_u/P00, g_v/P11)
 };
+
+struct LightViewData
+{
+    float4 centerClipPos; // @0
+    float2 axis1;         // @16
+    float2 axis2;         // @24
+    float opacity;        // @32
+    float2 depthGrad;     // @36
+    float raySigma;       // @44
+    uint origSplatIdx;    // @48 (global unique splat index = _SplatOffset + idx)
+};
+
+struct SharedLightData
+{
+    float3 splatLocalPos; // @0
+    float4 rot;           // @12
+    float3 scale;         // @28 (positive, already multiplied by _SplatScale)
+    float opacity;        // @40
+};
+
+float CalcShadowCutoffRadiusSq(float opacity, float cutoff)
+{
+    return log(max(opacity / cutoff, 1.0f));
+}
 
 // If we are rendering into backbuffer directly (e.g. HDR off, no postprocessing),
 // the color target texture is a render target (so projection is upside down),

@@ -21,7 +21,6 @@
 
 #include "DeviceRadixSort.hlsl"
 #include "GaussianSplatting.hlsl"
-#include "UnityCG.cginc"
 
 float4x4 _MatrixObjectToWorld;
 float4x4 _MatrixWorldToObject;
@@ -122,9 +121,10 @@ void CSCalcViewData (uint3 id : SV_DispatchThreadID)
 
     SplatData splat = LoadSplatGeometry(idx);
     SplatViewData view = (SplatViewData)0;
-    
+
     float3 centerWorldPos = mul(_MatrixObjectToWorld, float4(splat.pos,1)).xyz;
     float4 centerClipPos = mul(_MatrixVP, float4(centerWorldPos, 1));
+    float3 viewPos = mul(_MatrixMV, float4(splat.pos, 1.0f)).xyz;
     half opacityScale = _SplatOpacityScale;
     float splatScale = _SplatScale;
 
@@ -143,7 +143,7 @@ void CSCalcViewData (uint3 id : SV_DispatchThreadID)
         cov3d0 *= splatScale2;
         cov3d1 *= splatScale2;
         float3 cov2d = CalcCovariance2D(splat.pos, cov3d0, cov3d1, _MatrixMV, _MatrixP, _VecScreenParams);
-        
+
         float2 axis1, axis2;
         DecomposeCovariance(cov2d, axis1, axis2);
 
@@ -155,6 +155,9 @@ void CSCalcViewData (uint3 id : SV_DispatchThreadID)
         if (!outsideView)
         {
             view.pos = centerClipPos.xyz / centerClipPos.w;
+            view.eyeDepth = max(-viewPos.z, 1e-4f);
+            float unusedRaySigma;
+            CalcEllipsoidDepthPlane(splat.pos, boxRot, boxSize * splatScale, _MatrixMV, _MatrixP, view.depthGrad, unusedRaySigma);
             view.axis1 = f32tof16(axis1.x) | (f32tof16(axis1.y) << 16);
             view.axis2 = f32tof16(axis2.x) | (f32tof16(axis2.y) << 16);
             // load color / SH only for splats that passed frustum culling
@@ -170,12 +173,12 @@ void CSCalcViewData (uint3 id : SV_DispatchThreadID)
             view.color.y = (f32tof16(col.b) << 16) | f32tof16(col.a);
         }
     }
-    
+
     uint outputIndex = _SplatOffset + idx;
     _SplatViewData[outputIndex] = view;
     if (_WriteSortKeys != 0)
     {
-        float depth = -mul(_MatrixMV, float4(splat.pos, 1)).z;
+        float depth = -viewPos.z;
         _SplatSortDistances[outputIndex] = FloatToSortableUint(depth);
         _SplatSortKeys[outputIndex] = outputIndex;
     }

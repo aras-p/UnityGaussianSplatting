@@ -14,26 +14,42 @@ Shader "Gaussian Splatting/Render Splats"
         Pass
         {
             ZWrite [_ZWrite]
-            Blend [_SrcBlend] [_DstBlend]
+            Blend 0 [_SrcBlend] [_DstBlend]
+            Blend 1 [_SrcBlend] [_DstBlend]
             Cull Off
-            
+
 CGPROGRAM
 #pragma vertex vert
 #pragma fragment frag
 #pragma require compute
 #pragma use_dxc
 #pragma multi_compile_local __ SPLAT_REPROJECTED
+#pragma multi_compile _ GS_WRITE_DEPTH_GBUFFER
+#pragma multi_compile _ GS_SOFT_DEPTH_TEST
 
 #include "GaussianSplatting.hlsl"
 
 StructuredBuffer<uint> _OrderBuffer;
 float2 _SplatScreenSize;
 
+#if defined(GS_WRITE_DEPTH_GBUFFER)
+float4 _GSDepthFilterParams; // alpha cutoff, alpha power, unused, unused
+#endif
+
+#if defined(GS_SOFT_DEPTH_TEST)
+Texture2D _GSCameraDepthTexture;
+float4 _GSCameraZBufferParams;
+float4 _GSSoftDepthOrthoParams; // is orthographic, near, far, unused
+#endif
+
 struct v2f
 {
     half4 col : COLOR0;
     float2 pos : TEXCOORD0;
     nointerpolation uint idx : TEXCOORD1;
+#if defined(GS_WRITE_DEPTH_GBUFFER) || defined(GS_SOFT_DEPTH_TEST)
+    float eyeDepth : TEXCOORD2;
+#endif
     float4 vertex : SV_POSITION;
 };
 
@@ -77,6 +93,10 @@ v2f vert (uint vtxID : SV_VertexID, uint instID : SV_InstanceID)
 		float2 deltaScreenPos = (quadPos.x * axis1 + quadPos.y * axis2) * 2 / _SplatScreenSize;
 		o.vertex = float4(view.pos, 1);
 		o.vertex.xy += deltaScreenPos;
+#if defined(GS_WRITE_DEPTH_GBUFFER) || defined(GS_SOFT_DEPTH_TEST)
+		float delta = clamp(dot(view.depthGrad, deltaScreenPos), -view.eyeDepth * 0.5f, view.eyeDepth * 0.5f);
+		o.eyeDepth = max(1e-4f, view.eyeDepth + delta);
+#endif
 	}
 	FlipProjectionIfBackbuffer(o.vertex);
     return o;
@@ -103,7 +123,9 @@ uint3 pcg3d16(uint3 v)
 struct FragOutput
 {
     half4 color : SV_Target0;
-#if SPLAT_REPROJECTED
+#if defined(GS_WRITE_DEPTH_GBUFFER)
+    float4 depthMoments : SV_Target1;
+#elif defined(SPLAT_REPROJECTED)
     float depth : SV_Target1;
 #endif
 };
@@ -117,9 +139,31 @@ FragOutput frag (v2f i)
     if (alpha < 1.0/255.0)
         discard;
 
+#if defined(GS_SOFT_DEPTH_TEST)
+    float rawZ = _GSCameraDepthTexture.Load(int3(i.vertex.xy, 0)).r;
+#if UNITY_REVERSED_Z
+    float raw01 = 1.0f - rawZ;
+#else
+    float raw01 = rawZ;
+#endif
+    if (raw01 < 1.0f - 1e-6f)
+    {
+        float sceneEyeDepth = _GSSoftDepthOrthoParams.x > 0.5f
+            ? lerp(_GSSoftDepthOrthoParams.y, _GSSoftDepthOrthoParams.z, raw01)
+            : rcp(_GSCameraZBufferParams.z * rawZ + _GSCameraZBufferParams.w);
+        if (i.eyeDepth > sceneEyeDepth)
+            discard;
+    }
+#endif
+
+    FragOutput res;
     if (sgu_transparencyMode == 0)
     {
         i.col.rgb *= alpha;
+#if defined(GS_WRITE_DEPTH_GBUFFER)
+        float depthAlpha = alpha >= _GSDepthFilterParams.x ? pow(saturate(alpha), max(_GSDepthFilterParams.y, 0.25f)) : 0.0f;
+        res.depthMoments = float4(i.eyeDepth * depthAlpha, i.eyeDepth * i.eyeDepth * depthAlpha, i.vertex.z * depthAlpha, depthAlpha);
+#endif
     }
     else
     {
@@ -130,10 +174,12 @@ FragOutput frag (v2f i)
         if (alpha <= cutoff)
             discard;
         alpha = 1;
+#if defined(GS_WRITE_DEPTH_GBUFFER)
+        res.depthMoments = float4(i.eyeDepth, i.eyeDepth * i.eyeDepth, i.vertex.z, 1.0f);
+#endif
     }
-    FragOutput res;
     res.color = half4(i.col.rgb, alpha);
-#if SPLAT_REPROJECTED
+#if defined(SPLAT_REPROJECTED) && !defined(GS_WRITE_DEPTH_GBUFFER)
     res.depth = i.vertex.z;
 #endif
     return res;
