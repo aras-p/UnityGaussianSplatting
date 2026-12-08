@@ -554,6 +554,25 @@ namespace GaussianSplatting.Runtime
         public bool HasValidRenderResources => resourcesAreSetUp;
         public bool HasValidRenderSetup => m_SplatCount > 0 && m_GpuPosData != null && m_GpuColorData != null;
 
+        /// <summary>
+        /// Records commands on <paramref name="cmb"/> that draw all active splats into its current render target, as seen through
+        /// <paramref name="view"/> (world to camera, like <see cref="Camera.worldToCameraMatrix"/>) and <paramref name="projection"/>
+        /// (GPU projection, e.g. from <see cref="GL.GetGPUProjectionMatrix"/>) at <paramref name="width"/> x <paramref name="height"/> pixels.
+        /// For custom render loops, e.g. rendering splats into a texture from a tracked physical camera with its own intrinsics.
+        /// The target must be a render texture; it is not cleared and receives the same data as the splat target of the built-in
+        /// pipeline path (premultiplied color, coverage in alpha). <paramref name="cam"/> holds per-camera state and is not rendered;
+        /// it may be disabled. Returns false, without recording commands, when there is nothing to draw.
+        /// </summary>
+        public static bool RenderSplats(Camera cam, CommandBuffer cmb, Matrix4x4 view, Matrix4x4 projection, int width, int height)
+        {
+            var system = GaussianSplatRenderSystem.instance;
+            if (!system.GatherSplatsForCamera(cam))
+                return false;
+            cmb.SetGlobalVector(Props.CameraTargetTextureTexelSize, Vector4.zero);
+            system.SortAndRenderSplats(cam, cmb, projection, width, height, view);
+            return true;
+        }
+
         static GraphicsBuffer Upload(NativeArray<uint> data, string name)
         {
             var buffer = new GraphicsBuffer(GraphicsBuffer.Target.Raw, data.Length, 4) { name = name };
