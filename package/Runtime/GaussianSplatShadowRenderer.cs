@@ -132,7 +132,8 @@ namespace GaussianSplatting.Runtime
         private Shader ResolveShadowCasterShader() => shadowCasterShader ? shadowCasterShader : GaussianSplatRenderingOptions.instance.shaderShadowCasterSplat;
         private Shader ResolveDeferredShadowShader() => deferredShadowShader ? deferredShadowShader : GaussianSplatRenderingOptions.instance.shaderDeferredShadow;
         private Shader ResolveMeshShadowCasterShader() => meshShadowCasterShader ? meshShadowCasterShader : GaussianSplatRenderingOptions.instance.shaderShadowCasterMesh;
-        internal bool HasValidShadowCasterSetup => ResolveShadowCasterShader() && EnsureShadowCompute();
+        internal bool HasValidShadowCasterSetup => HasShadowCasterSetup(EffectiveShadowBackendMode == ShadowBackendMode.QuantileTransmittance);
+        bool HasShadowCasterSetup(bool quantile) => quantile ? m_QuantileShadowCS != null : ResolveShadowCasterShader() && EnsureShadowCompute();
         internal bool HasValidDeferredShadowSetup => ResolveDeferredShadowShader() != null;
 
         [Header("디버깅 (Debugging)")]
@@ -178,19 +179,19 @@ namespace GaussianSplatting.Runtime
             }
         }
 
-        bool CanAllocateShadowBuffers()
+        bool CanAllocateShadowBuffers(bool quantile)
         {
             long total = 0;
             string error = null;
-            m_SplatUtilitiesCS.GetKernelThreadGroupSizes(m_SharedKernel, out uint sharedGroupSize, out _, out _);
-            m_SplatUtilitiesCS.GetKernelThreadGroupSizes(m_ViewKernel, out uint viewGroupSize, out _, out _);
+            var cs = quantile ? m_QuantileShadowCS : m_SplatUtilitiesCS;
+            cs.GetKernelThreadGroupSizes(quantile ? m_QtsmSharedKernel : m_SharedKernel, out uint sharedGroupSize, out _, out _);
+            cs.GetKernelThreadGroupSizes(quantile ? m_QtsmProjectAndCountKernel : m_ViewKernel, out uint viewGroupSize, out _, out _);
             foreach (var gs in m_SplatRenderersScratch)
             {
                 total += gs.splatCount;
                 if (gs.splatCount > 65535L * System.Math.Min(sharedGroupSize, viewGroupSize))
                     error = $"Cannot render shadows for '{gs.name}': splat count exceeds the compute dispatch limit.";
             }
-            bool quantile = EffectiveShadowBackendMode == ShadowBackendMode.QuantileTransmittance;
             if (quantile && total > 65535L * kQtsmGroupSize)
                 error = "QTSM projected splat count exceeds the compute dispatch limit.";
             if (total > int.MaxValue || total * (quantile ? kQtsmProjectedSplatStride : kLightViewDataStride) > SystemInfo.maxGraphicsBufferSize)
@@ -303,14 +304,20 @@ namespace GaussianSplatting.Runtime
             var cs = shadowUtilitiesOverride ? shadowUtilitiesOverride : GaussianSplatRenderingOptions.instance.csShadowUtilities;
             if (!cs || !SystemInfo.supportsComputeShaders) return false;
             if (m_SplatUtilitiesCS == cs) return true;
-            if (!cs.HasKernel("CSResetLightIndirectArgs") || !cs.HasKernel("CSCalcLightViewData") || !cs.HasKernel("CSCalcSharedLightData"))
+            m_SplatUtilitiesCS = null;
+            if (!TryFindSupportedKernel(cs, "CSResetLightIndirectArgs", out m_ResetKernel) ||
+                !TryFindSupportedKernel(cs, "CSCalcLightViewData", out m_ViewKernel) ||
+                !TryFindSupportedKernel(cs, "CSCalcSharedLightData", out m_SharedKernel))
                 return false;
-            m_ResetKernel = cs.FindKernel("CSResetLightIndirectArgs");
-            m_ViewKernel = cs.FindKernel("CSCalcLightViewData");
-            m_SharedKernel = cs.FindKernel("CSCalcSharedLightData");
             m_SplatUtilitiesCS = cs;
             MarkShadowsDirty();
             return true;
+        }
+
+        static bool TryFindSupportedKernel(ComputeShader cs, string name, out int kernel)
+        {
+            kernel = cs.HasKernel(name) ? cs.FindKernel(name) : -1;
+            return kernel >= 0 && cs.IsSupported(kernel);
         }
 
         void MigrateShadowSettings()
@@ -393,7 +400,8 @@ namespace GaussianSplatting.Runtime
 
         internal bool IsRenderNeeded()
         {
-            if (!HasValidLightSource || !HasValidSplatSources || !HasValidShadowCasterSetup || !CanAllocateShadowBuffers())
+            bool quantile = EffectiveShadowBackendMode == ShadowBackendMode.QuantileTransmittance;
+            if (!HasValidLightSource || !HasValidSplatSources || !HasShadowCasterSetup(quantile) || !CanAllocateShadowBuffers(quantile))
             {
                 m_ShadowMapValid = false;
                 return false;
@@ -419,22 +427,23 @@ namespace GaussianSplatting.Runtime
             return desc;
         }
 
-        void DispatchSharedDataKernel(CommandBuffer cmd)
+        void DispatchSharedDataKernel(CommandBuffer cmd, bool quantile)
         {
             cmd.BeginSample(s_ProfCalcSharedData);
 
-            var cs = m_SplatUtilitiesCS;
-            cs.GetKernelThreadGroupSizes(m_SharedKernel, out uint groupSize, out _, out _);
-            cmd.SetComputeBufferParam(cs, m_SharedKernel, s_SharedLightDataOutputID, m_SharedLightDataBuffer);
+            var cs = quantile ? m_QuantileShadowCS : m_SplatUtilitiesCS;
+            int kernel = quantile ? m_QtsmSharedKernel : m_SharedKernel;
+            cs.GetKernelThreadGroupSizes(kernel, out uint groupSize, out _, out _);
+            cmd.SetComputeBufferParam(cs, kernel, s_SharedLightDataOutputID, m_SharedLightDataBuffer);
             cmd.SetComputeVectorParam(cs, s_ShadowFloaterParamsID, FloaterParams);
             int offset = 0;
             foreach (var gs in m_SplatRenderersScratch)
             {
-                gs.SetShadowGeometryOnCS(cmd, cs, m_SharedKernel);
+                gs.SetShadowGeometryOnCS(cmd, cs, kernel);
                 cmd.SetComputeIntParam(cs, GaussianSplatRenderer.Props.SplatOffset, offset);
                 cmd.SetComputeFloatParam(cs, GaussianSplatRenderer.Props.SplatScale, gs.m_SplatScale);
                 cmd.SetComputeFloatParam(cs, GaussianSplatRenderer.Props.SplatOpacityScale, gs.m_OpacityScale);
-                cmd.DispatchCompute(cs, m_SharedKernel, (gs.splatCount - 1) / (int)groupSize + 1, 1, 1);
+                cmd.DispatchCompute(cs, kernel, (gs.splatCount - 1) / (int)groupSize + 1, 1, 1);
                 offset += gs.splatCount;
             }
             cmd.EndSample(s_ProfCalcSharedData);
@@ -484,8 +493,8 @@ namespace GaussianSplatting.Runtime
         {
             bool wasValid = HasValidShadowMap;
             m_ShadowMapValid = false;
-            if (!HasValidLightSource || !HasValidSplatSources || !HasValidShadowCasterSetup || !CanAllocateShadowBuffers()) return;
-            m_SharedDataDirty |= HasSharedDataChanged();
+            if (!HasValidLightSource || !HasValidSplatSources || !HasShadowCasterSetup(quantile) || !CanAllocateShadowBuffers(quantile)) return;
+            m_SharedDataDirty |= quantile != (m_PreviousBackend == ShadowBackendMode.QuantileTransmittance) || HasSharedDataChanged();
             EnsureGpuResourcesForCompute(quantile);
             if (m_SharedLightDataBuffer == null || !m_SharedLightDataBuffer.IsValid() ||
                 (!quantile && (m_LightViewDataBuffer == null || !m_LightViewDataBuffer.IsValid() ||
@@ -494,7 +503,7 @@ namespace GaussianSplatting.Runtime
                 Debug.LogError("Could not allocate shadow compute buffers.", this);
                 return;
             }
-            if (m_SharedDataDirty) DispatchSharedDataKernel(cmd);
+            if (m_SharedDataDirty) DispatchSharedDataKernel(cmd, quantile);
 
             float far = GetEffectiveFarPlane();
             bool castMeshes = drawMeshCasters && enableMeshShadowCasting;
@@ -528,13 +537,13 @@ namespace GaussianSplatting.Runtime
         const int kQtsmMaxFaceRefs = 2097152;
         const int kQtsmGroupSize = 256;
 
-        RenderTexture m_QtsmCrossingsRT, m_QtsmMetaRT, m_QtsmMeshDepthRT, m_QtsmMeshDepthStencilRT;
+        RenderTexture m_QtsmCrossingsRT, m_QtsmMetaRT, m_QtsmMeshDepthRT, m_QtsmMeshDepthFaceRT;
         bool m_QtsmHasMeshDepth, m_LoggedQtsmFallback;
         GraphicsFormat m_QtsmFormat;
-        ComputeShader m_QtsmShader, m_CheckedQtsmShader;
+        ComputeShader m_QuantileShadowCS, m_CheckedQtsmShader;
         bool m_CheckedQtsmSupport;
         int m_QtsmClearFaceKernel, m_QtsmProjectAndCountKernel, m_QtsmPrefixSumBlocksKernel, m_QtsmPrefixSumBlockTotalsKernel;
-        int m_QtsmAddBlockOffsetsKernel, m_QtsmScatterTilesKernel, m_QtsmEvaluateFaceKernel;
+        int m_QtsmAddBlockOffsetsKernel, m_QtsmScatterTilesKernel, m_QtsmEvaluateFaceKernel, m_QtsmSharedKernel;
         GraphicsBuffer m_QtsmProjectedSplatsBuffer;
         GraphicsBuffer m_QtsmTileCountsBuffer;
         GraphicsBuffer m_QtsmTileOffsetsBuffer;
@@ -549,37 +558,7 @@ namespace GaussianSplatting.Runtime
             get
             {
                 if (shadowBackendMode != ShadowBackendMode.QuantileTransmittance) return ShadowBackendMode.StochasticDepth;
-                var cs = quantileShadowOverride ? quantileShadowOverride : GaussianSplatRenderingOptions.instance.csQuantileShadow;
-                if (!m_CheckedQtsmSupport || m_CheckedQtsmShader != cs)
-                {
-                    m_CheckedQtsmSupport = true;
-                    m_CheckedQtsmShader = cs;
-                    m_QtsmShader = null;
-                    var usage = GraphicsFormatUsage.LoadStore | GraphicsFormatUsage.Sample;
-                    m_QtsmFormat = GraphicsFormat.R16G16B16A16_SFloat;
-                    if (!SystemInfo.IsFormatSupported(m_QtsmFormat, usage)) m_QtsmFormat = GraphicsFormat.R32G32B32A32_SFloat;
-                    if (cs && SystemInfo.supportsComputeShaders && SystemInfo.supports2DArrayTextures &&
-                        SystemInfo.IsFormatSupported(m_QtsmFormat, usage) &&
-                        cs.HasKernel("CSQtsmClearFace") &&
-                        cs.HasKernel("CSQtsmProjectAndCount") &&
-                        cs.HasKernel("CSQtsmPrefixSumBlocks") &&
-                        cs.HasKernel("CSQtsmPrefixSumBlockTotals") &&
-                        cs.HasKernel("CSQtsmAddBlockOffsets") &&
-                        cs.HasKernel("CSQtsmScatterTiles") &&
-                        cs.HasKernel("CSQtsmEvaluateFace"))
-                    {
-                        m_QtsmClearFaceKernel = cs.FindKernel("CSQtsmClearFace");
-                        m_QtsmProjectAndCountKernel = cs.FindKernel("CSQtsmProjectAndCount");
-                        m_QtsmPrefixSumBlocksKernel = cs.FindKernel("CSQtsmPrefixSumBlocks");
-                        m_QtsmPrefixSumBlockTotalsKernel = cs.FindKernel("CSQtsmPrefixSumBlockTotals");
-                        m_QtsmAddBlockOffsetsKernel = cs.FindKernel("CSQtsmAddBlockOffsets");
-                        m_QtsmScatterTilesKernel = cs.FindKernel("CSQtsmScatterTiles");
-                        m_QtsmEvaluateFaceKernel = cs.FindKernel("CSQtsmEvaluateFace");
-                        m_QtsmShader = cs;
-                        m_LightDirty = true;
-                    }
-                }
-                if (m_QtsmShader) return ShadowBackendMode.QuantileTransmittance;
+                if (EnsureQtsmCompute()) return ShadowBackendMode.QuantileTransmittance;
                 if (!m_LoggedQtsmFallback)
                 {
                     Debug.LogWarning("QTSM compute kernels or texture formats unavailable. Using Stochastic Depth.", this);
@@ -587,6 +566,35 @@ namespace GaussianSplatting.Runtime
                 }
                 return ShadowBackendMode.StochasticDepth;
             }
+        }
+
+        bool EnsureQtsmCompute()
+        {
+            var cs = quantileShadowOverride ? quantileShadowOverride : GaussianSplatRenderingOptions.instance.csQuantileShadow;
+            if (m_CheckedQtsmSupport && m_CheckedQtsmShader == cs) return m_QuantileShadowCS != null;
+
+            m_CheckedQtsmSupport = true;
+            m_CheckedQtsmShader = cs;
+            m_QuantileShadowCS = null;
+            if (!cs || !SystemInfo.supportsComputeShaders || !SystemInfo.supports2DArrayTextures) return false;
+
+            var usage = GraphicsFormatUsage.LoadStore | GraphicsFormatUsage.Sample;
+            m_QtsmFormat = GraphicsFormat.R16G16B16A16_SFloat;
+            if (!SystemInfo.IsFormatSupported(m_QtsmFormat, usage)) m_QtsmFormat = GraphicsFormat.R32G32B32A32_SFloat;
+            if (!SystemInfo.IsFormatSupported(m_QtsmFormat, usage) ||
+                !TryFindSupportedKernel(cs, "CSQtsmCalcSharedLightData", out m_QtsmSharedKernel) ||
+                !TryFindSupportedKernel(cs, "CSQtsmClearFace", out m_QtsmClearFaceKernel) ||
+                !TryFindSupportedKernel(cs, "CSQtsmProjectAndCount", out m_QtsmProjectAndCountKernel) ||
+                !TryFindSupportedKernel(cs, "CSQtsmPrefixSumBlocks", out m_QtsmPrefixSumBlocksKernel) ||
+                !TryFindSupportedKernel(cs, "CSQtsmPrefixSumBlockTotals", out m_QtsmPrefixSumBlockTotalsKernel) ||
+                !TryFindSupportedKernel(cs, "CSQtsmAddBlockOffsets", out m_QtsmAddBlockOffsetsKernel) ||
+                !TryFindSupportedKernel(cs, "CSQtsmScatterTiles", out m_QtsmScatterTilesKernel) ||
+                !TryFindSupportedKernel(cs, "CSQtsmEvaluateFace", out m_QtsmEvaluateFaceKernel))
+                return false;
+
+            m_QuantileShadowCS = cs;
+            MarkShadowsDirty();
+            return true;
         }
 
         int EffectiveResolution => EffectiveShadowBackendMode == ShadowBackendMode.StochasticDepth ? shadowCubemapResolution :
@@ -602,7 +610,8 @@ namespace GaussianSplatting.Runtime
 
         static bool EnsureQtsmTexture(ref RenderTexture rt, string name, RenderTextureDescriptor desc)
         {
-            if (rt && rt.IsCreated() && rt.width == desc.width && rt.graphicsFormat == desc.graphicsFormat) return true;
+            if (rt && rt.IsCreated() && rt.width == desc.width && rt.graphicsFormat == desc.graphicsFormat &&
+                rt.depthStencilFormat == desc.depthStencilFormat) return true;
             ReleaseTexture(ref rt);
             rt = new RenderTexture(desc)
             {
@@ -616,7 +625,7 @@ namespace GaussianSplatting.Runtime
             ReleaseTexture(ref m_QtsmCrossingsRT);
             ReleaseTexture(ref m_QtsmMetaRT);
             ReleaseTexture(ref m_QtsmMeshDepthRT);
-            ReleaseTexture(ref m_QtsmMeshDepthStencilRT);
+            ReleaseTexture(ref m_QtsmMeshDepthFaceRT);
             m_QtsmHasMeshDepth = false;
             ReleaseQtsmBuffers();
         }
@@ -660,19 +669,26 @@ namespace GaussianSplatting.Runtime
             m_QtsmHasMeshDepth = hasMeshCasters && ResolveMeshShadowCasterShader();
             if (m_QtsmHasMeshDepth)
             {
+                const CopyTextureSupport copyFlags = CopyTextureSupport.Basic | CopyTextureSupport.DifferentTypes;
+                bool copyFace = (SystemInfo.copyTextureSupport & copyFlags) == copyFlags;
+                var depthFormat = SystemInfo.GetGraphicsFormat(DefaultFormat.DepthStencil);
                 desc.enableRandomWrite = false;
                 desc.graphicsFormat = GraphicsFormat.R32_SFloat;
+                desc.depthStencilFormat = copyFace ? GraphicsFormat.None : depthFormat;
                 if (!EnsureQtsmTexture(ref m_QtsmMeshDepthRT, "GS_QtsmMeshDepth", desc)) return false;
-                desc.dimension = TextureDimension.Tex2D;
-                desc.volumeDepth = 1;
-                desc.graphicsFormat = GraphicsFormat.None;
-                desc.depthBufferBits = 24;
-                if (!EnsureQtsmTexture(ref m_QtsmMeshDepthStencilRT, "GS_QtsmMeshDepthStencil", desc)) return false;
+                if (copyFace)
+                {
+                    desc.dimension = TextureDimension.Tex2D;
+                    desc.volumeDepth = 1;
+                    desc.depthStencilFormat = depthFormat;
+                    if (!EnsureQtsmTexture(ref m_QtsmMeshDepthFaceRT, "GS_QtsmMeshDepthFace", desc)) return false;
+                }
+                else ReleaseTexture(ref m_QtsmMeshDepthFaceRT);
             }
             else
             {
                 ReleaseTexture(ref m_QtsmMeshDepthRT);
-                ReleaseTexture(ref m_QtsmMeshDepthStencilRT);
+                ReleaseTexture(ref m_QtsmMeshDepthFaceRT);
             }
 
             int tiles = res / kQtsmTileSize;
@@ -686,7 +702,8 @@ namespace GaussianSplatting.Runtime
             EnsureQtsmBuffer(ref m_QtsmTileSplatIdsBuffer, kQtsmMaxFaceRefs);
             EnsureQtsmBuffer(ref m_QtsmWideSplatIdsBuffer, kQtsmMaxWideSplats);
             EnsureQtsmBuffer(ref m_QtsmCountersBuffer, 4);
-            var cs = m_QtsmShader;
+            var cs = m_QuantileShadowCS;
+            cs.GetKernelThreadGroupSizes(m_QtsmProjectAndCountKernel, out uint projectGroupSize, out _, out _);
             cmd.SetComputeIntParam(cs, "_QtsmMaxProjectedSplats", m_TotalSplats);
             cmd.SetComputeIntParam(cs, "_QtsmTilesX", tiles);
             cmd.SetComputeIntParam(cs, "_QtsmTilesY", tiles);
@@ -747,13 +764,11 @@ namespace GaussianSplatting.Runtime
                 {
                     var o2w = gs.transform.localToWorldMatrix;
                     var mv = view * o2w;
-                    float scale = Mathf.Max(o2w.GetColumn(0).magnitude, Mathf.Max(o2w.GetColumn(1).magnitude, o2w.GetColumn(2).magnitude));
-                    cmd.SetComputeFloatParam(cs, s_LightObjectMaxScaleID, scale);
                     cmd.SetComputeIntParam(cs, GaussianSplatRenderer.Props.SplatCount, gs.splatCount);
                     cmd.SetComputeIntParam(cs, GaussianSplatRenderer.Props.SplatOffset, offset);
                     cmd.SetComputeMatrixParam(cs, s_LightMVPMatrixID, projection * mv);
                     cmd.SetComputeMatrixParam(cs, s_LightModelViewMatrixID, mv);
-                    cmd.DispatchCompute(cs, m_QtsmProjectAndCountKernel, (gs.splatCount - 1) / kQtsmGroupSize + 1, 1, 1);
+                    cmd.DispatchCompute(cs, m_QtsmProjectAndCountKernel, (gs.splatCount - 1) / (int)projectGroupSize + 1, 1, 1);
                     offset += gs.splatCount;
                 }
                 cmd.DispatchCompute(cs, m_QtsmPrefixSumBlocksKernel, blocks, 1, 1);
@@ -879,6 +894,7 @@ namespace GaussianSplatting.Runtime
         private void DrawMeshFaces(CommandBuffer cmd, RenderTexture shadowCubemap, bool quantile, bool restoreInvertCulling)
         {
             int res = quantile ? m_QtsmMeshDepthRT.width : shadowCubemap.width;
+            bool copyFace = quantile && m_QtsmMeshDepthFaceRT;
             var faceViewport = new Rect(0, 0, res, res);
             int passOffset = quantile ? 4 : 0;
             var meshShader = ResolveMeshShadowCasterShader();
@@ -896,11 +912,8 @@ namespace GaussianSplatting.Runtime
                 {
                     var face = (CubemapFace)i;
                     var view = GetLightViewMatrixForFace(face);
-                    if (quantile)
-                    {
-                        var colorSlice = new RenderTargetIdentifier(m_QtsmMeshDepthRT, 0, CubemapFace.Unknown, i);
-                        cmd.SetRenderTarget(colorSlice, new RenderTargetIdentifier(m_QtsmMeshDepthStencilRT));
-                    }
+                    if (copyFace) cmd.SetRenderTarget(m_QtsmMeshDepthFaceRT);
+                    else if (quantile) cmd.SetRenderTarget(m_QtsmMeshDepthRT, 0, CubemapFace.Unknown, i);
                     else cmd.SetRenderTarget(shadowCubemap, 0, face);
                     cmd.SetViewport(faceViewport);
                     if (quantile) cmd.ClearRenderTarget(true, true, Color.clear, 1f);
@@ -930,6 +943,7 @@ namespace GaussianSplatting.Runtime
                             cmd.DrawRenderer(caster, m_MeshShadowCasterMaterial, sub, passOffset + (twoSided ? 3 : 2));
                         }
                     }
+                    if (copyFace) cmd.CopyTexture(m_QtsmMeshDepthFaceRT, 0, 0, m_QtsmMeshDepthRT, i, 0);
                 }
                 cmd.SetInvertCulling(restoreInvertCulling);
             }
