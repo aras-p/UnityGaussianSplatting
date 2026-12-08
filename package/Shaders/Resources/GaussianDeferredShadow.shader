@@ -80,7 +80,10 @@ float2 ReadGaussianDepth(int2 px)
     if (moments.a < 1e-10)
         return 0.0;
     float eyeDepth = moments.r / moments.a;
-    return float2(eyeDepth, max(0.0, moments.g / moments.a - eyeDepth * eyeDepth));
+    float rawVar = moments.g / moments.a - eyeDepth * eyeDepth;
+    float fp32Floor = eyeDepth * eyeDepth * 1e-6;
+    float variance = rawVar > fp32Floor ? (rawVar - fp32Floor) : 0.0;
+    return float2(eyeDepth, variance);
 }
 
 bool ReadSceneClipDepth(int2 px, out float rawZ)

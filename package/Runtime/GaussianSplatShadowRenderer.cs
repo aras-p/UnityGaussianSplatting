@@ -146,7 +146,9 @@ namespace GaussianSplatting.Runtime
         private Material m_MeshShadowCasterMaterial;
         private readonly List<Renderer> m_MeshCasterScratch = new();
         private readonly List<Material> m_MeshMaterialScratch = new();
+        private readonly Dictionary<int, (Mesh Mesh, Transform[] Bones)> m_SkinnedBones = new();
         private int m_MeshCasterHash, m_PreviousMeshCasterHash, m_BakeVersion;
+        private bool m_HasUntrackedDynamicMeshCasters;
         private MaterialPropertyBlock m_CasterMpbScratch;
         private bool m_ShadowCubemapValid;
         private Material m_DeferredShadowMaterial;
@@ -323,6 +325,7 @@ namespace GaussianSplatting.Runtime
         {
             m_SharedDataDirty = true;
             m_LightDirty = true;
+            m_SkinnedBones.Clear();
         }
 
         void OnValidate()
@@ -375,7 +378,8 @@ namespace GaussianSplatting.Runtime
                 return false;
             }
             m_LightDirty |= HasLightViewChanged();
-            return m_LightDirty || !HasValidShadowCubemap || forceCubemapRenderForDebug;
+            return m_LightDirty || !HasValidShadowCubemap || forceCubemapRenderForDebug ||
+                (enableMeshShadowCasting && m_HasUntrackedDynamicMeshCasters);
         }
 
         public RenderTextureDescriptor GetShadowFaceDescriptor()
@@ -426,6 +430,7 @@ namespace GaussianSplatting.Runtime
 
         internal void RenderShadowFaces(CommandBuffer cmd, RenderTexture shadowCubemap, bool drawMeshCasters = true, bool restoreInvertCulling = false)
         {
+            bool wasValid = HasValidShadowCubemap;
             m_ShadowCubemapValid = false;
             if (!HasValidLightSource || !HasValidSplatSources || !HasValidShadowCasterSetup || !CanAllocateShadowBuffers()) return;
             if (shadowCubemap == null)
@@ -480,6 +485,9 @@ namespace GaussianSplatting.Runtime
             bool castMeshes = drawMeshCasters && enableMeshShadowCasting;
             if (castMeshes)
                 CollectLightMeshCasters(EffectiveLightTransform.position, far, out m_MeshCasterHash);
+            // An untracked caster can require a refresh even when all tracked inputs are unchanged.
+            bool updateBakeVersion = !castMeshes || !m_HasUntrackedDynamicMeshCasters || !wasValid ||
+                m_LightDirty || m_SharedDataDirty || forceCubemapRenderForDebug || m_MeshCasterHash != m_PreviousMeshCasterHash;
             bool hasMeshCasters = castMeshes && m_MeshCasterScratch.Count > 0;
             bool canCopyWholeCubemap = (SystemInfo.copyTextureSupport & CopyTextureSupport.Basic) != 0;
             if (hasMeshCasters)
@@ -578,10 +586,10 @@ namespace GaussianSplatting.Runtime
                                 continue;
                             }
 
-                            ResolveCutoutInputs(caster, sub, material, out var map, out var st, out var cutoff, out var baseAlpha);
+                            ResolveCutoutInputs(caster, sub, material, out var map, out var st, out var cutoutParams);
                             cmd.SetGlobalTexture(s_CutoutMapID, map ? map : Texture2D.whiteTexture);
                             cmd.SetGlobalVector(s_CutoutMapSTID, st);
-                            cmd.SetGlobalVector(s_CutoutParamsID, new Vector4(cutoff, baseAlpha, 0f, 0f));
+                            cmd.SetGlobalVector(s_CutoutParamsID, cutoutParams);
                             cmd.DrawRenderer(caster, m_MeshShadowCasterMaterial, sub, twoSided ? 3 : 2);
                         }
                     }
@@ -591,7 +599,8 @@ namespace GaussianSplatting.Runtime
             m_SharedDataDirty = false;
             m_LightDirty = false;
             m_ShadowCubemapValid = true;
-            m_BakeVersion++;
+            if (updateBakeVersion)
+                m_BakeVersion++;
             m_IdleFramesSinceBake = 0;
             m_LastShadowFrame = Time.renderedFrameCount;
             UpdatePreviousSettings(castMeshes);
@@ -879,8 +888,24 @@ namespace GaussianSplatting.Runtime
             ((material.HasProperty("_Cull") && material.GetFloat("_Cull") < 0.5f) ||
              (material.HasProperty("_DoubleSidedEnable") && material.GetFloat("_DoubleSidedEnable") > 0.5f));
 
+        private static bool TryGetFloat(MaterialPropertyBlock properties, Material material, string name, out float value)
+        {
+            if (properties != null && properties.HasFloat(name))
+            {
+                value = properties.GetFloat(name);
+                return true;
+            }
+            if (material.HasProperty(name))
+            {
+                value = material.GetFloat(name);
+                return true;
+            }
+            value = default;
+            return false;
+        }
+
         private void ResolveCutoutInputs(Renderer caster, int submeshIndex, Material material, out Texture map, out Vector4 st,
-            out float cutoff, out float baseAlpha)
+            out Vector4 cutoutParams)
         {
             MaterialPropertyBlock properties = null;
             if (caster.HasPropertyBlock())
@@ -912,19 +937,48 @@ namespace GaussianSplatting.Runtime
                 break;
             }
 
-            cutoff = properties != null && properties.HasFloat("_Cutoff") ? properties.GetFloat("_Cutoff")
-                : properties != null && properties.HasFloat("_AlphaCutoff") ? properties.GetFloat("_AlphaCutoff")
-                : material.HasProperty("_Cutoff") ? material.GetFloat("_Cutoff")
-                : material.HasProperty("_AlphaCutoff") ? material.GetFloat("_AlphaCutoff") : 0.5f;
-            baseAlpha = properties != null && properties.HasColor("_BaseColor") ? properties.GetColor("_BaseColor").a
+            bool useShadowThreshold = TryGetFloat(properties, material, "_UseShadowThreshold", out float useShadowCutoff) && useShadowCutoff > 0.5f;
+            if (!(useShadowThreshold && TryGetFloat(properties, material, "_AlphaCutoffShadow", out float cutoff)) &&
+                !TryGetFloat(properties, material, "_Cutoff", out cutoff) &&
+                !TryGetFloat(properties, material, "_AlphaCutoff", out cutoff))
+                cutoff = 0.5f;
+            float baseAlpha = properties != null && properties.HasColor("_BaseColor") ? properties.GetColor("_BaseColor").a
                 : properties != null && properties.HasColor("_Color") ? properties.GetColor("_Color").a
                 : material.HasProperty("_BaseColor") ? material.GetColor("_BaseColor").a
                 : material.HasProperty("_Color") ? material.GetColor("_Color").a : 1f;
+            TryGetFloat(properties, material, "_AlphaRemapMin", out float alphaRemapMin);
+            if (!TryGetFloat(properties, material, "_AlphaRemapMax", out float alphaRemapMax))
+                alphaRemapMax = 1f;
+            cutoutParams = new Vector4(cutoff, baseAlpha, alphaRemapMin, alphaRemapMax);
+        }
+
+        private int GetSkinnedPoseHash(SkinnedMeshRenderer skinned, Mesh mesh, int casterId)
+        {
+            // shortcut: same-mesh bone rebinds need MarkShadowsDirty until rebinds can be detected without allocations.
+            if (!m_SkinnedBones.TryGetValue(casterId, out var cached) || cached.Mesh != mesh)
+                m_SkinnedBones[casterId] = cached = (mesh, skinned.bones);
+
+            var poseHash = new System.HashCode();
+            var rootBone = skinned.rootBone;
+            poseHash.Add(rootBone ? rootBone.localToWorldMatrix : Matrix4x4.identity);
+            poseHash.Add(skinned.localBounds);
+            if (cached.Bones != null)
+                foreach (var bone in cached.Bones)
+                    if (bone)
+                        poseHash.Add(bone.localToWorldMatrix);
+
+            int blendShapeCount = mesh.blendShapeCount;
+            for (int b = 0; b < blendShapeCount; ++b)
+                poseHash.Add(skinned.GetBlendShapeWeight(b));
+
+            m_HasUntrackedDynamicMeshCasters |= (cached.Bones == null || cached.Bones.Length == 0) && blendShapeCount == 0;
+            return poseHash.ToHashCode();
         }
 
         private void CollectLightMeshCasters(Vector3 lightPos, float far, out int stateHash)
         {
             m_MeshCasterScratch.Clear();
+            m_HasUntrackedDynamicMeshCasters = false;
             var lightBounds = new Bounds(lightPos, Vector3.one * (far * 2f));
             stateHash = 0;
             foreach (var caster in Object.FindObjectsByType<Renderer>(FindObjectsSortMode.None))
@@ -946,14 +1000,15 @@ namespace GaussianSplatting.Runtime
                         material ? material.shader : null, material ? material.renderQueue : 0, twoSided, alphaClip));
                     if (alphaClip)
                     {
-                        ResolveCutoutInputs(caster, sub, material, out var map, out var st, out var cutoff, out var baseAlpha);
-                        materialHash.Add(System.HashCode.Combine(map ? map.GetInstanceID() : 0, st, cutoff, baseAlpha));
+                        ResolveCutoutInputs(caster, sub, material, out var map, out var st, out var cutoutParams);
+                        materialHash.Add(System.HashCode.Combine(map ? map.GetInstanceID() : 0, map ? map.updateCount : 0u, st, cutoutParams));
                     }
                 }
+                int casterId = caster.GetInstanceID();
+                int poseHash = caster is SkinnedMeshRenderer skinned ? GetSkinnedPoseHash(skinned, mesh, casterId) : 0;
                 // Unsorted scene queries can return static casters in a different order.
-                stateHash = unchecked(stateHash + System.HashCode.Combine(caster.GetInstanceID(), caster.transform.localToWorldMatrix,
-                    caster.bounds, caster.shadowCastingMode, mesh.GetInstanceID(), mesh.subMeshCount,
-                    caster is SkinnedMeshRenderer ? Time.frameCount : 0, materialHash.ToHashCode()));
+                stateHash = unchecked(stateHash + System.HashCode.Combine(casterId, caster.transform.localToWorldMatrix,
+                    caster.bounds, caster.shadowCastingMode, mesh.GetInstanceID(), mesh.subMeshCount, poseHash, materialHash.ToHashCode()));
             }
         }
 
@@ -1124,6 +1179,7 @@ namespace GaussianSplatting.Runtime
             m_PreviousMatrices.Clear();
             m_MeshCasterScratch.Clear();
             m_MeshMaterialScratch.Clear();
+            m_SkinnedBones.Clear();
             CleanupShadowCubemap();
             CleanupTransientBuffers();
 

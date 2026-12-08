@@ -14,15 +14,57 @@ namespace GaussianSplatting.Runtime
     class GaussianSplatHDRPPass : CustomPass
     {
         static bool s_LoggedAfterPostProcessWarning;
-        // HDRP 14 and 17 expose XRPass through an internal HDCamera property.
-        static readonly Func<HDCamera, XRPass> s_GetXrPass = typeof(HDCamera)
-            .GetProperty("xr", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic)?
-            .GetGetMethod(true)?.CreateDelegate(typeof(Func<HDCamera, XRPass>)) as Func<HDCamera, XRPass>;
+        static bool s_LoggedXrReflectionWarning;
+        static readonly Func<HDCamera, XRPass> s_GetXrPass = InitGetXrPass();
+        static readonly FieldInfo s_XrViewConstants = InitXrViewConstants();
         RTHandle m_RenderTarget, m_DepthTarget, m_GBufferDepthTarget, m_ResolvedDepthRT, m_PrivateDepthRT, m_LitRenderTarget;
         RTHandle m_ShadowMaskRT, m_ShadowTempRT, m_ShadowMaskHalfRT, m_ShadowTempHalfRT;
         GaussianSplatTemporalAccumulator m_Temporal;
         Material m_ResolveDepthFallbackMat;
         readonly RenderTargetIdentifier[] m_MrtTargets = new RenderTargetIdentifier[2];
+
+        static Func<HDCamera, XRPass> InitGetXrPass()
+        {
+            try
+            {
+                return typeof(HDCamera).GetProperty("xr", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic)?
+                    .GetGetMethod(true)?.CreateDelegate(typeof(Func<HDCamera, XRPass>)) as Func<HDCamera, XRPass>;
+            }
+            catch (Exception)
+            {
+                return null;
+            }
+        }
+
+        static FieldInfo InitXrViewConstants()
+        {
+            try
+            {
+                return typeof(HDCamera).GetField("m_XRViewConstants", BindingFlags.Instance | BindingFlags.NonPublic);
+            }
+            catch (Exception)
+            {
+                return null;
+            }
+        }
+
+        static int GetIntermediateSlice(RenderTexture texture, TextureDimension dimension, XRPass xr, int view, int viewCount)
+        {
+            if (dimension != TextureDimension.Tex2DArray)
+                return 0;
+            if (!texture)
+                return view;
+
+            int volumeDepth = texture.volumeDepth;
+            // An XR multipass intermediate can have just one eye even when the display target has two.
+            if (xr.enabled && !xr.singlePassEnabled && volumeDepth > viewCount)
+            {
+                int displaySlice = xr.GetTextureArraySlice(view);
+                if (displaySlice >= 0 && displaySlice < volumeDepth)
+                    return displaySlice;
+            }
+            return Mathf.Min(view, volumeDepth - 1);
+        }
 
         static RTHandle Allocate(string name, GraphicsFormat format, float scale = 1f) =>
             RTHandles.Alloc(Vector2.one * scale, slices: 1, dimension: TextureDimension.Tex2D, colorFormat: format, useDynamicScale: true,
@@ -37,6 +79,11 @@ namespace GaussianSplatting.Runtime
         protected override void Execute(CustomPassContext ctx)
         {
             var cam = ctx.hdCamera.camera;
+            if (cam.stereoEnabled && s_GetXrPass == null && !s_LoggedXrReflectionWarning)
+            {
+                Debug.LogWarning("[GaussianSplatHDRPPass] Could not access the HDRP XR pass. Gaussian splats will render a single view.");
+                s_LoggedXrReflectionWarning = true;
+            }
             var xr = s_GetXrPass?.Invoke(ctx.hdCamera) ?? XRSystem.emptyPass;
             int viewCount = xr.enabled && xr.singlePassEnabled ? xr.viewCount : 1;
             var system = GaussianSplatRenderSystem.instance;
@@ -76,6 +123,8 @@ namespace GaussianSplatting.Runtime
             bool deferred = cubemap != null && shadow.HasValidDeferredShadowSetup;
             var depthTexture = ctx.cameraDepthBuffer.rt;
             TextureDimension depthDim = depthTexture ? depthTexture.dimension : TextureXR.dimension;
+            var colorTexture = ctx.cameraColorBuffer.rt;
+            TextureDimension colorDim = colorTexture ? colorTexture.dimension : TextureXR.dimension;
             bool isMsaa = depthTexture ? depthTexture.antiAliasing > 1 : ctx.hdCamera.msaaEnabled;
             bool isAfterPostProcess = injectionPoint == CustomPassInjectionPoint.AfterPostProcess;
             if (deferred && isAfterPostProcess && !s_LoggedAfterPostProcessWarning)
@@ -97,9 +146,15 @@ namespace GaussianSplatting.Runtime
                 m_ResolvedDepthRT ??= Allocate("_GSResolvedSceneDepth", GraphicsFormat.R32_SFloat);
             if (needPrivateDepth)
             {
+#if UNITY_6000_0_OR_NEWER
+                m_PrivateDepthRT ??= RTHandles.Alloc(Vector2.one, GraphicsFormat.D32_SFloat, slices: 1,
+                    filterMode: FilterMode.Point, wrapMode: TextureWrapMode.Clamp,
+                    dimension: TextureDimension.Tex2D, useDynamicScale: true, name: "_GSSplatPrivateDepth");
+#else
                 m_PrivateDepthRT ??= RTHandles.Alloc(Vector2.one, slices: 1, depthBufferBits: DepthBits.Depth32,
                     colorFormat: GraphicsFormat.None, filterMode: FilterMode.Point, wrapMode: TextureWrapMode.Clamp,
                     dimension: TextureDimension.Tex2D, useDynamicScale: true, name: "_GSSplatPrivateDepth");
+#endif
             }
 
             RTHandle splatDepth = null;
@@ -137,24 +192,34 @@ namespace GaussianSplatting.Runtime
             RenderTargetIdentifier cameraColor = ctx.cameraColorBuffer.nameID;
             RenderTargetIdentifier rawSceneDepth = ctx.cameraDepthBuffer.nameID;
             bool depthSourceIsMsaa = isMsaa && (!depthTexture || depthTexture.bindTextureMS);
+            var xrViewConstants = xr.enabled && xr.singlePassEnabled
+                ? s_XrViewConstants?.GetValue(ctx.hdCamera) as HDCamera.ViewConstants[] : null;
             for (int v = 0; v < viewCount; ++v)
             {
                 Matrix4x4 view = xr.enabled ? xr.GetViewMatrix(v) : cam.worldToCameraMatrix;
-                Matrix4x4 projection = xr.enabled ? GL.GetGPUProjectionMatrix(xr.GetProjMatrix(v), true) : ctx.hdCamera.mainViewConstants.projMatrix;
+                Matrix4x4 projection = ctx.hdCamera.mainViewConstants.projMatrix;
+                if (xr.enabled && xr.singlePassEnabled)
+                {
+                    if (xrViewConstants != null && v < xrViewConstants.Length)
+                        projection = xrViewConstants[v].projMatrix;
+                    else if (v > 0)
+                        projection = GL.GetGPUProjectionMatrix(xr.GetProjMatrix(v), true);
+                }
                 int eye = xr.enabled ? (xr.singlePassEnabled ? v + 1 : xr.multipassId + 1) : 0;
-                int targetSlice = xr.enabled ? xr.GetTextureArraySlice(v) : 0;
+                int depthSlice = GetIntermediateSlice(depthTexture, depthDim, xr, v, viewCount);
+                int colorSlice = GetIntermediateSlice(colorTexture, colorDim, xr, v, viewCount);
 
                 bool extracted = false;
                 if (needExtractDepth)
                 {
                     if (shadow)
-                        extracted = shadow.DispatchExtractSceneDepth(cmd, rawSceneDepth, depthDim, depthSourceIsMsaa, targetSlice, m_ResolvedDepthRT, splatSize);
+                        extracted = shadow.DispatchExtractSceneDepth(cmd, rawSceneDepth, depthDim, depthSourceIsMsaa, depthSlice, m_ResolvedDepthRT, splatSize);
                     if (!extracted)
                     {
                         if (options.shaderDeferredShadow && !m_ResolveDepthFallbackMat)
                             m_ResolveDepthFallbackMat = CoreUtils.CreateEngineMaterial(options.shaderDeferredShadow);
                         extracted = GaussianSplatShadowRenderer.DispatchExtractSceneDepth(cmd, m_ResolveDepthFallbackMat,
-                            rawSceneDepth, depthDim, depthSourceIsMsaa, targetSlice, m_ResolvedDepthRT, splatSize);
+                            rawSceneDepth, depthDim, depthSourceIsMsaa, depthSlice, m_ResolvedDepthRT, splatSize);
                     }
                 }
                 RenderTargetIdentifier sampledDepth2D = extracted ? (RenderTargetIdentifier)m_ResolvedDepthRT : rawSceneDepth;
@@ -169,7 +234,7 @@ namespace GaussianSplatting.Runtime
                 else if (isMsaa)
                     attachment = BuiltinRenderTextureType.None;
                 else
-                    attachment = new RenderTargetIdentifier(rawSceneDepth, 0, CubemapFace.Unknown, targetSlice);
+                    attachment = new RenderTargetIdentifier(rawSceneDepth, 0, CubemapFace.Unknown, depthSlice);
 
                 RenderTargetIdentifier splatForComposite = m_RenderTarget;
                 cmd.SetGlobalTexture(GaussianSplatRenderer.Props.GaussianSplatRT, splatForComposite);
@@ -205,7 +270,7 @@ namespace GaussianSplatting.Runtime
                 bool maskOk = deferred && shadow.DispatchDeferredShadowMask(cmd, cam, view, projection, m_GBufferDepthTarget,
                     mask, temp, m_ShadowMaskRT, m_GBufferDepthTarget.rtHandleProperties.rtHandleScale, splatSize,
                     mask.rtHandleProperties.rtHandleScale, Vector2Int.Max(Vector2Int.one, mask.GetScaledSize(splatSize)));
-                if (maskOk && shadow.DispatchDeferredDebugView(cmd, cameraColor, splatSize, targetSize, targetSlice))
+                if (maskOk && shadow.DispatchDeferredDebugView(cmd, cameraColor, splatSize, targetSize, colorSlice))
                     continue;
 
                 bool alreadyLit = maskOk && filter != StochasticTemporalFilter.None;
@@ -227,10 +292,10 @@ namespace GaussianSplatting.Runtime
                     cmd.SetGlobalTexture(GaussianSplatRenderer.Props.GaussianSplatRT, splatForComposite);
                 }
                 if (maskOk && allowMeshReceive && hasDepth2D)
-                    shadow.DispatchMeshReceiveShadow(cmd, splatForComposite, sampledDepth2D, cameraColor, splatSize, targetSlice);
+                    shadow.DispatchMeshReceiveShadow(cmd, splatForComposite, sampledDepth2D, cameraColor, splatSize, colorSlice);
 
                 cmd.BeginSample(GaussianSplatRenderSystem.s_ProfCompose);
-                CoreUtils.SetRenderTarget(cmd, ctx.cameraColorBuffer, ClearFlag.None, depthSlice: targetSlice);
+                CoreUtils.SetRenderTarget(cmd, ctx.cameraColorBuffer, ClearFlag.None, depthSlice: colorSlice);
                 cmd.SetViewport(new Rect(0, 0, targetSize.x, targetSize.y));
                 cmd.SetGlobalVector(GaussianSplatShadowRenderer.CompositeViewportId, new Vector4(targetSize.x, targetSize.y, splatSize.x, splatSize.y));
                 cmd.SetGlobalInteger(GaussianSplatRenderer.Props.SplatAlreadyLit, alreadyLit ? 1 : 0);

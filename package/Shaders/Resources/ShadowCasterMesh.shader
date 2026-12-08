@@ -11,7 +11,7 @@ Shader "Hidden/Gaussian Splatting/ShadowCasterMesh"
         Texture2D _GSCutoutMap;
         SamplerState sampler_GSCutoutMap;
         float4 _GSCutoutMap_ST;
-        float4 _GSCutoutParams; // x = cutoff, y = baseColorAlpha
+        float4 _GSCutoutParams; // x = cutoff, y = baseColorAlpha, z = alphaRemapMin, w = alphaRemapMax
 
         struct v2fOpaque
         {
@@ -43,7 +43,8 @@ Shader "Hidden/Gaussian Splatting/ShadowCasterMesh"
 
         void fragCutout(v2fCutout i)
         {
-            float alpha = _GSCutoutMap.Sample(sampler_GSCutoutMap, i.uv).a * _GSCutoutParams.y;
+            float texAlpha = _GSCutoutMap.Sample(sampler_GSCutoutMap, i.uv).a;
+            float alpha = lerp(_GSCutoutParams.z, _GSCutoutParams.w, texAlpha) * _GSCutoutParams.y;
             clip(alpha - _GSCutoutParams.x);
         }
         ENDCG

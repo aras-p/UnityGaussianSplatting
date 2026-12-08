@@ -62,7 +62,7 @@ namespace GaussianSplatting.Runtime
                 internal TextureHandle GaussianSplatRT;
                 internal TextureHandle GaussianSplatDepthRT;
                 internal GaussianSplatShadowRenderer ShadowRenderer;
-                internal TextureHandle CameraDepth, GaussianDepthRT, ShadowMaskRT, ShadowTempRT, FullResShadowMaskRT;
+                internal TextureHandle DepthSource, GaussianDepthRT, ShadowMaskRT, ShadowTempRT, FullResShadowMaskRT;
                 internal RenderTargetIdentifier[] Mrt;
                 internal Vector2Int MaskSize;
                 internal TextureHandle PrivateDepthRT, ResolvedSceneDepth, GaussianLitSplatRT;
@@ -156,10 +156,15 @@ namespace GaussianSplatting.Runtime
                 passData.SourceTexture = resourceData.activeColorTexture;
                 passData.SourceDepth = resourceData.activeDepthTexture;
                 passData.GaussianSplatRT = textureHandle;
-                passData.CameraDepth = resourceData.cameraDepthTexture;
-                var depthSource = passData.CameraDepth.IsValid() ? passData.CameraDepth : passData.SourceDepth;
-                var depthInfo = renderGraph.GetTextureDesc(depthSource);
                 passData.IsMsaa = cameraData.cameraTargetDescriptor.msaaSamples > 1;
+                var sourceDepthInfo = renderGraph.GetTextureDesc(passData.SourceDepth);
+                var cameraDepth = resourceData.cameraDepthTexture;
+                // The URP depth copy keeps the farthest sample at MSAA edges.
+                passData.DepthSource = passData.IsMsaa && sourceDepthInfo.msaaSamples != MSAASamples.None && sourceDepthInfo.bindTextureMS
+                    ? passData.SourceDepth
+                    : cameraDepth.IsValid() ? cameraDepth : passData.SourceDepth;
+                var depthInfo = passData.DepthSource.Equals(passData.SourceDepth)
+                    ? sourceDepthInfo : renderGraph.GetTextureDesc(passData.DepthSource);
                 passData.DepthSourceDimension = depthInfo.dimension;
                 bool depthSrcIsMsaa = depthInfo.msaaSamples != MSAASamples.None;
                 passData.DepthSourceIsMsaa = depthSrcIsMsaa && depthInfo.bindTextureMS;
@@ -233,11 +238,11 @@ namespace GaussianSplatting.Runtime
                     }
                 }
 
-                if (passData.CameraDepth.IsValid() && !passData.CameraDepth.Equals(passData.SourceDepth))
-                    builder.UseTexture(passData.CameraDepth, AccessFlags.Read);
+                if (!passData.DepthSource.Equals(passData.SourceDepth))
+                    builder.UseTexture(passData.DepthSource, AccessFlags.Read);
 
                 builder.UseTexture(resourceData.activeColorTexture, AccessFlags.ReadWrite);
-                builder.UseTexture(resourceData.activeDepthTexture, AccessFlags.ReadWrite);
+                builder.UseTexture(passData.SourceDepth, AccessFlags.ReadWrite);
                 builder.UseTexture(textureHandle, AccessFlags.ReadWrite);
                 builder.AllowGlobalStateModification(true);
                 builder.AllowPassCulling(false);
@@ -257,7 +262,7 @@ namespace GaussianSplatting.Runtime
                     var viewport = new Rect(0, 0, data.Width, data.Height);
                     bool needPrivateDepth = data.PrivateDepthRT.IsValid();
                     RenderTargetIdentifier cameraColor = data.SourceTexture;
-                    RenderTargetIdentifier rawSceneDepth = data.CameraDepth.IsValid() ? data.CameraDepth : data.SourceDepth;
+                    RenderTargetIdentifier rawSceneDepth = data.DepthSource;
                     cmd.SetGlobalVector(GaussianSplatRenderer.Props.CameraTargetTextureTexelSize, Vector4.zero);
                     cmd.SetGlobalVector(GaussianSplatShadowRenderer.CompositeViewportId, Vector4.zero);
                     cmd.SetGlobalInteger(GaussianSplatRenderer.Props.SplatAlreadyLit, 0);
