@@ -5,6 +5,7 @@ CGINCLUDE
 #pragma require compute
 #pragma use_dxc
 #include "UnityCG.cginc"
+#include "GaussianShadowCommon.hlsl"
 
 struct v2f
 {
@@ -20,12 +21,66 @@ v2f vert (uint vtxID : SV_VertexID)
 }
 
 Texture2D _GaussianSplatRT;
+Texture2D _GaussianDepthRT;
+Texture2D _ShadowMaskRT;
+float4 _GSCompositeViewport; // xy: target viewport size, zw: splat viewport size
+float4 _GSDepthRTScale;
+float4x4 _GSCameraInvProj;
+float4x4 _GSCameraToWorld;
+float4 _GSCameraPos;
+
+float3 ReconstructWorldPos(int2 px, float eyeDepth)
+{
+    float2 uv = (px + 0.5) / _GSDepthRTScale.zw;
+    float2 ndc = uv * 2.0 - 1.0;
+#if UNITY_UV_STARTS_AT_TOP
+    ndc.y = -ndc.y;
+#endif
+    float4 viewH = mul(_GSCameraInvProj, float4(ndc, 0.5, 1.0));
+    float3 viewRay = viewH.xyz / max(abs(viewH.w), 1e-6) * (viewH.w < 0.0 ? -1.0 : 1.0);
+    float3 viewPos = _GSCameraPos.w < 0.5 ? viewRay * (eyeDepth / max(-viewRay.z, 1e-5)) :
+        float3(viewRay.xy, -eyeDepth);
+    return mul(_GSCameraToWorld, float4(viewPos, 1.0)).xyz;
+}
 
 half4 frag (v2f i) : SV_Target
 {
-    half4 col = _GaussianSplatRT.Load(int3(i.vertex.xy, 0));
-    col.rgb = GammaToLinearSpace(col.a != 0 ? col.rgb/col.a : col.rgb);
-    return float4(col.rgb, col.a);
+    int2 px = (_GSCompositeViewport.x > 0.5 && _GSCompositeViewport.z > 0.5)
+        ? min(int2(floor((i.vertex.xy / _GSCompositeViewport.xy) * _GSCompositeViewport.zw)), max(int2(_GSCompositeViewport.zw) - 1, 0))
+        : int2(i.vertex.xy);
+    half4 col = _GaussianSplatRT.Load(int3(px, 0));
+    float3 linearCol = GammaToLinearSpace(col.a != 0 ? col.rgb / col.a : col.rgb);
+    if (_ShadowEnabled != 0u)
+    {
+        float vis = _ShadowMaskRT.Load(int3(px, 0)).r;
+        float3 ambient = max(_ShadowTintColor.rgb, 0.0) * _ShadowBrightness;
+        float preserve = saturate(_ShadowTintColor.w);
+        float luma = dot(linearCol, float3(0.2126, 0.7152, 0.0722));
+        float darkFactor = 1.0 - smoothstep(0.02, 0.25, luma);
+        bool attenuated = _PointLightAttenParams.x > 0.0;
+        float3 preserveFloor = attenuated ? 1.0 : min(_PointLightColor.rgb, 1.0);
+        float3 effectiveAmbient = lerp(ambient, max(ambient, preserveFloor), preserve * darkFactor);
+
+        float3 lightFactor;
+        if (attenuated)
+        {
+            float4 moments = _GaussianDepthRT.Load(int3(px, 0));
+            // Faint splats can contribute color without writing depth moments.
+            float atten = 1.0;
+            if (moments.a >= 1e-4)
+            {
+                float3 worldPos = ReconstructWorldPos(px, moments.r / moments.a);
+                atten = GS_ComputePointLightAttenuation(worldPos - _PointLightPosition);
+            }
+            lightFactor = effectiveAmbient + _PointLightColor.rgb * (vis * atten);
+        }
+        else
+        {
+            lightFactor = lerp(effectiveAmbient, _PointLightColor.rgb, vis);
+        }
+        linearCol *= lightFactor;
+    }
+    return half4(linearCol, col.a);
 }
 ENDCG
     SubShader
@@ -57,6 +112,7 @@ Texture2D _SplatHistory;
 
 #if defined(SPLAT_REPROJECTED)
 Texture2D _GaussianSplatDepthRT;
+uint _GSUseGBufferDepth;
 SamplerState linear_clamp_sampler;
 float4x4 _SplatInvViewProjection;
 float4x4 _SplatPreviousViewProjection;
@@ -82,7 +138,7 @@ half4 ReprojectHistory(float2 pixel, half4 current)
     float projectionY = _CameraTargetTexture_TexelSize.z == 1.0 ? 1.0 : -1.0;
     clipXY.y *= projectionY;
 
-    float depth = _GaussianSplatDepthRT.Load(int3(pixel, 0)).r;
+    float depth = _GSUseGBufferDepth != 0u ? _GaussianDepthRT.Load(int3(pixel, 0)).b : _GaussianSplatDepthRT.Load(int3(pixel, 0)).r;
     float4 world;
     if (current.a == 0)
     {
