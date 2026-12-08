@@ -105,30 +105,22 @@ float3 ReconstructSceneWorldPos(int2 px, float rawZ)
     return HomogeneousDivide(mul(_GSSceneDepthInvVP, float4(PixelNdc(px), rawZ, 1.0)));
 }
 
-float ReadReceiverEyeDepth(int2 px, bool mesh)
-{
-    if (!mesh)
-        return ReadGaussianDepth(px).x;
-
-    float rawZ;
-    if (!ReadSceneClipDepth(px, rawZ))
-        return 0.0;
-    return -HomogeneousDivide(mul(_GSSceneDepthInvProj, float4(PixelNdc(px), rawZ, 1.0))).z;
-}
-
-float3 ReceiverTangent(int2 px, int2 offset, float3 worldPos, float eyeDepth, bool mesh)
+float3 ReceiverTangent(int2 px, int2 offset, float3 worldPos, float eyeDepth, bool mesh, float maxDepthJump)
 {
     int2 viewportMax = int2(_GSDepthRTScale.zw) - 1;
     int2 before = max(px - offset, 0);
     int2 after = min(px + offset, viewportMax);
     if (!mesh)
     {
-        float beforeDepth = ReadReceiverEyeDepth(before, false);
-        float afterDepth = ReadReceiverEyeDepth(after, false);
-        if (beforeDepth > 0.0 && any(before != px) &&
-            (afterDepth <= 0.0 || all(after == px) || abs(beforeDepth - eyeDepth) <= abs(afterDepth - eyeDepth)))
+        float beforeDepth = ReadGaussianDepth(before).x;
+        float afterDepth = ReadGaussianDepth(after).x;
+        float beforeJump = abs(beforeDepth - eyeDepth);
+        float afterJump = abs(afterDepth - eyeDepth);
+        bool hasBefore = beforeDepth > 0.0 && any(before != px) && beforeJump <= maxDepthJump;
+        bool hasAfter = afterDepth > 0.0 && any(after != px) && afterJump <= maxDepthJump;
+        if (hasBefore && (!hasAfter || beforeJump <= afterJump))
             return worldPos - ReconstructWorldPos(before, beforeDepth);
-        if (afterDepth > 0.0 && any(after != px))
+        if (hasAfter)
             return ReconstructWorldPos(after, afterDepth) - worldPos;
         return 0.0;
     }
@@ -146,12 +138,19 @@ float3 ReceiverTangent(int2 px, int2 offset, float3 worldPos, float eyeDepth, bo
     return 0.0;
 }
 
-float3 ReconstructWorldNormal(int2 px, float3 worldPos, float eyeDepth, bool mesh)
+float3 ReconstructWorldNormal(int2 px, float3 worldPos, float eyeDepth, float depthStdDev, bool mesh)
 {
     float3 viewDir = _GSCameraPos.w < 0.5 ? normalize(_GSCameraPos.xyz - worldPos) :
         normalize(mul((float3x3)_GSCameraToWorld, float3(0.0, 0.0, 1.0)));
-    float3 dx = ReceiverTangent(px, int2(2, 0), worldPos, eyeDepth, mesh);
-    float3 dy = ReceiverTangent(px, int2(0, 2), worldPos, eyeDepth, mesh);
+    int step = mesh ? 2 : 1;
+    float maxDepthJump = 0.0;
+    if (!mesh)
+    {
+        float worldPixelSize = length(ReconstructWorldPos(px + int2(1, 0), eyeDepth) - worldPos);
+        maxDepthJump = max(2.0 * worldPixelSize, 2.0 * min(depthStdDev, 0.05));
+    }
+    float3 dx = ReceiverTangent(px, int2(step, 0), worldPos, eyeDepth, mesh, maxDepthJump);
+    float3 dy = ReceiverTangent(px, int2(0, step), worldPos, eyeDepth, mesh, maxDepthJump);
     float3 normal = cross(dx, dy);
     float normalSq = dot(normal, normal);
     if (normalSq <= 1e-20)
@@ -161,16 +160,16 @@ float3 ReconstructWorldNormal(int2 px, float3 worldPos, float eyeDepth, bool mes
 
 float BilateralWeight(int2 px, float centerDepth, float3 centerNormal)
 {
-    float depth = ReadGaussianDepth(px).x;
-    if (depth <= 0.0)
+    float2 depth = ReadGaussianDepth(px);
+    if (depth.x <= 0.0)
         return 0.0;
 
-    float depthDelta = (depth - centerDepth) / max(_GSShadowDenoiseParams.x, 1e-4);
+    float depthDelta = (depth.x - centerDepth) / max(_GSShadowDenoiseParams.x, 1e-4);
     float weight = exp(-0.5 * depthDelta * depthDelta);
     if (weight < 1e-6)
         return 0.0;
-    float3 worldPos = ReconstructWorldPos(px, depth);
-    float3 normal = ReconstructWorldNormal(px, worldPos, depth, false);
+    float3 worldPos = ReconstructWorldPos(px, depth.x);
+    float3 normal = ReconstructWorldNormal(px, worldPos, depth.x, sqrt(depth.y), false);
     float normalWeight = pow(max(saturate(dot(normal, centerNormal)), 1e-6), _GSShadowDenoiseParams.y);
     return weight * normalWeight;
 }
@@ -182,19 +181,20 @@ float DeferredShadow(v2f i) : SV_Target
     if (depth.x <= 0.0 || _ShadowEnabled == 0u)
         return 1.0;
     float3 worldPos = ReconstructWorldPos(px, depth.x);
-    float3 normal = ReconstructWorldNormal(px, worldPos, depth.x, false);
-    return SampleGaussianPointShadowReceiverPlane(worldPos, normal, sqrt(depth.y), i.vertex.xy);
+    float depthStdDev = sqrt(depth.y);
+    float3 normal = ReconstructWorldNormal(px, worldPos, depth.x, depthStdDev, false);
+    return SampleGaussianPointShadowReceiverPlane(worldPos, normal, depthStdDev, i.vertex.xy);
 }
 
 float DenoiseATrous(int2 maskPx, int stepSize)
 {
     int2 px = MaskToFullPixel(maskPx);
-    float depth = ReadGaussianDepth(px).x;
-    if (depth <= 0.0)
+    float2 depth = ReadGaussianDepth(px);
+    if (depth.x <= 0.0)
         return 1.0;
 
-    float3 worldPos = ReconstructWorldPos(px, depth);
-    float3 normal = ReconstructWorldNormal(px, worldPos, depth, false);
+    float3 worldPos = ReconstructWorldPos(px, depth.x);
+    float3 normal = ReconstructWorldNormal(px, worldPos, depth.x, sqrt(depth.y), false);
     float sum = 4.0 * _GSShadowSourceRT.Load(int3(maskPx, 0)).r;
     float weightSum = 4.0;
     int2 viewportMax = int2(_GSShadowMaskScale.zw) - 1;
@@ -208,7 +208,7 @@ float DenoiseATrous(int2 maskPx, int stepSize)
                 continue;
             int2 tap = clamp(maskPx + int2(x, y) * stepSize, 0, viewportMax);
             float spatialWeight = x == 0 || y == 0 ? 2.0 : 1.0;
-            float weight = spatialWeight * BilateralWeight(MaskToFullPixel(tap), depth, normal);
+            float weight = spatialWeight * BilateralWeight(MaskToFullPixel(tap), depth.x, normal);
             sum += weight * _GSShadowSourceRT.Load(int3(tap, 0)).r;
             weightSum += weight;
         }
@@ -234,7 +234,8 @@ float BilateralUpsample(v2f i) : SV_Target
         return 1.0;
 
     float3 worldPos = ReconstructWorldPos(px, depth.x);
-    float3 normal = ReconstructWorldNormal(px, worldPos, depth.x, false);
+    float depthStdDev = sqrt(depth.y);
+    float3 normal = ReconstructWorldNormal(px, worldPos, depth.x, depthStdDev, false);
     float2 maskPos = (px + 0.5) * _GSShadowMaskScale.zw / _GSDepthRTScale.zw - 0.5;
     int2 basePx = int2(floor(maskPos));
     float2 fraction = frac(maskPos);
@@ -256,7 +257,7 @@ float BilateralUpsample(v2f i) : SV_Target
     }
     if (weightSum > 1e-5)
         return sum / weightSum;
-    return SampleGaussianPointShadowReceiverPlane(worldPos, normal, sqrt(depth.y), i.vertex.xy);
+    return SampleGaussianPointShadowReceiverPlane(worldPos, normal, depthStdDev, i.vertex.xy);
 }
 
 half4 MeshReceiveShadow(v2f i) : SV_Target
@@ -273,7 +274,7 @@ half4 MeshReceiveShadow(v2f i) : SV_Target
     float4 clipPos = float4(PixelNdc(px), rawZ, 1.0);
     float3 worldPos = HomogeneousDivide(mul(_GSSceneDepthInvVP, clipPos));
     float eyeDepth = -HomogeneousDivide(mul(_GSSceneDepthInvProj, clipPos)).z;
-    float3 normal = ReconstructWorldNormal(px, worldPos, eyeDepth, true);
+    float3 normal = ReconstructWorldNormal(px, worldPos, eyeDepth, 0.0, true);
     float vis = SampleGaussianSplatOnlyPointShadow(worldPos, normal, i.vertex.xy);
     float attenuation = lerp(1.0, vis, strength);
     return half4(attenuation, attenuation, attenuation, 1.0);
@@ -297,7 +298,7 @@ half4 DebugView(v2f i) : SV_Target
     if (_GSDebugViewMode == 2)
     {
         float3 worldPos = ReconstructWorldPos(px, depth.x);
-        float3 normal = ReconstructWorldNormal(px, worldPos, depth.x, false);
+        float3 normal = ReconstructWorldNormal(px, worldPos, depth.x, sqrt(depth.y), false);
         return half4(normal * 0.5 + 0.5, 1.0);
     }
 

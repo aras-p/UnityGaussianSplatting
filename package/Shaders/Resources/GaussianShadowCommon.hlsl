@@ -9,7 +9,12 @@ SamplerState sampler_point_clamp;
 #define GS_POINT_CLAMP_SAMPLER_DECLARED
 #endif
 uint _ShadowEnabled;
-uint _ShadowBackendMode; // 0: StochasticDepth, 1: QuantileTransmittance (reserved)
+uint _ShadowBackendMode; // 0: StochasticDepth, 1: QuantileTransmittance
+Texture2DArray<float4> _QtsmCrossingsArray;
+Texture2DArray<float4> _QtsmMetaArray;
+Texture2DArray<float> _QtsmMeshDepthArray;
+uint _QtsmHasMeshDepth;
+float4 _QtsmParams; // resolution, inverse resolution, unused, unused
 float3 _PointLightPosition;
 float _GSShadowBias;
 float _LightNearPlaneGS;
@@ -22,6 +27,8 @@ float4 _PointLightColor; // direct RGB, linear lighting flag
 float4 _PointLightAttenParams; // inverse squared range, squared softening, far fade start ratio, unused
 float4 _ShadowReceiverParams; // normal bias, variance bias, PCSS flag, light radius
 float4 _ShadowTintColor; // linear ambient RGB, baked shadow preservation
+
+static const float4 kQtsmTauThresholds = float4(0.02f, 0.10f, 0.35f, 1.40f);
 
 static const float2 kGS_PcfOffsets9[9] =
 {
@@ -82,14 +89,111 @@ bool GS_IsClearShadowDepth(float rawDepth)
 #endif
 }
 
-float SampleGaussianPointShadowTapFrom(TextureCube shadowCube, float3 sampleVec, float effectiveBias)
+int4 GS_QtsmTexel(float3 sampleVec, float faceDepth)
 {
-    // Phase 4 QTSM: decode the four quantile depths and evaluate transmittance here.
-    if (_ShadowBackendMode != 0u)
+    // Match the face view matrices, choosing X then Y at edges tied for largest axis.
+    float3 axis = abs(sampleVec);
+    float2 projected;
+    int face;
+    if (axis.x >= axis.y && axis.x >= axis.z)
+    {
+        face = sampleVec.x >= 0.0f ? 0 : 1;
+        projected = float2(face == 0 ? -sampleVec.z : sampleVec.z, -sampleVec.y);
+    }
+    else if (axis.y >= axis.z)
+    {
+        face = sampleVec.y >= 0.0f ? 2 : 3;
+        projected = float2(sampleVec.x, face == 2 ? sampleVec.z : -sampleVec.z);
+    }
+    else
+    {
+        face = sampleVec.z >= 0.0f ? 4 : 5;
+        projected = float2(face == 4 ? sampleVec.x : -sampleVec.x, -sampleVec.y);
+    }
+
+    float2 uv = 0.5f + 0.5f * projected / faceDepth;
+    int2 texel = clamp(int2(floor(_QtsmParams.x * uv)), 0, int(_QtsmParams.x) - 1);
+    return int4(texel, face, 0);
+}
+
+float GS_DecodeQtsmTransmittance(float4 crossings, float tauTotal, float u)
+{
+    if (u >= 1.0f)
+        return exp(-tauTotal);
+
+    float prevU = 0.0f;
+    float prevTau = 0.0f;
+    [unroll]
+    for (int i = 0; i < 4; ++i)
+    {
+        if (crossings[i] > 1.0f)
+            continue;
+        float knotU = max(prevU, crossings[i]);
+        float knotTau = min(kQtsmTauThresholds[i], tauTotal);
+        if (u < knotU)
+            return exp(-lerp(prevTau, knotTau, (u - prevU) / (knotU - prevU)));
+        prevU = knotU;
+        prevTau = knotTau;
+    }
+    return exp(-lerp(prevTau, tauTotal, (u - prevU) / (1.0f - prevU)));
+}
+
+float GS_SampleQtsmTap(float3 sampleVec, float faceDepth, float effectiveBias, bool includeMeshDepth,
+    out float blockerFaceDepth)
+{
+    int4 texel = GS_QtsmTexel(sampleVec, faceDepth);
+    if (includeMeshDepth && _QtsmHasMeshDepth != 0u)
+    {
+        float meshDepth = _QtsmMeshDepthArray.Load(texel);
+        if (meshDepth > 0.0f && meshDepth < _LightFarPlaneGS && faceDepth > meshDepth + effectiveBias)
+        {
+            blockerFaceDepth = meshDepth;
+            return 0.0f;
+        }
+    }
+
+    blockerFaceDepth = 0.0f;
+    float4 meta = _QtsmMetaArray.Load(texel);
+    if (meta.w < 0.5f || meta.z <= 0.0f)
         return 1.0f;
 
+    float evalDepth = faceDepth - effectiveBias;
+    float tMin = exp2(meta.x);
+    if (evalDepth <= tMin)
+        return 1.0f;
+
+    float tMax = exp2(meta.y);
+    float4 crossings = _QtsmCrossingsArray.Load(texel);
+    blockerFaceDepth = 0.5f * (tMin + tMax);
+    [unroll]
+    for (int i = 0; i < 4; ++i)
+    {
+        if (crossings[i] <= 1.0f)
+        {
+            blockerFaceDepth = lerp(tMin, tMax, saturate(crossings[i]));
+            break;
+        }
+    }
+
+    if (evalDepth >= tMax)
+        return exp(-meta.z);
+    float u = saturate((evalDepth - tMin) / max(tMax - tMin, 1e-6f));
+    return GS_DecodeQtsmTransmittance(crossings, meta.z, u);
+}
+
+float SampleGaussianPointShadowTapFrom(TextureCube shadowCube, float3 sampleVec, float effectiveBias,
+    bool includeMeshDepth)
+{
     float receiverDepth = GS_GetLightFaceDepth(sampleVec);
     if (receiverDepth < _LightNearPlaneGS || receiverDepth > _LightFarPlaneGS)
+        return 1.0f;
+
+    if (_ShadowBackendMode == 1u && receiverDepth > 1e-6f)
+    {
+        float unusedBlockerDepth;
+        return GS_SampleQtsmTap(sampleVec, receiverDepth, effectiveBias, includeMeshDepth, unusedBlockerDepth);
+    }
+    if (_ShadowBackendMode != 0u)
         return 1.0f;
 
     float rawDepth = shadowCube.SampleLevel(sampler_point_clamp, sampleVec, 0).r;
@@ -97,6 +201,11 @@ float SampleGaussianPointShadowTapFrom(TextureCube shadowCube, float3 sampleVec,
         return 1.0f;
     float mapDepth = GS_DecodeLightLinearDepth(rawDepth);
     return receiverDepth <= mapDepth + effectiveBias || mapDepth >= _LightFarPlaneGS ? 1.0f : 0.0f;
+}
+
+float SampleGaussianPointShadowTapFrom(TextureCube shadowCube, float3 sampleVec, float effectiveBias)
+{
+    return SampleGaussianPointShadowTapFrom(shadowCube, sampleVec, effectiveBias, true);
 }
 
 float GS_ComputeSmoothFarFade(float3 lightVec)
@@ -126,7 +235,7 @@ float3 GS_ProjectShadowTap(float3 tap, float3 normal, float planeDistance, float
 }
 
 float SampleGaussianPointShadowReceiverPlaneFrom(TextureCube shadowCube, float3 worldPos, float3 worldNormal,
-    float depthStdDev, float2 pixelCoord)
+    float depthStdDev, float2 pixelCoord, bool includeMeshDepth)
 {
     if (_ShadowEnabled == 0u)
         return 1.0f;
@@ -139,14 +248,15 @@ float SampleGaussianPointShadowReceiverPlaneFrom(TextureCube shadowCube, float3 
     float3 normal = worldNormal * rsqrt(max(dot(worldNormal, worldNormal), 1e-12f));
     float NdotL = saturate(dot(normal, -normalize(lightVec)));
     float sinTheta = sqrt(saturate(1.0f - NdotL * NdotL));
-    float texelWorldSize = 2.0f * faceDepth * _ShadowPcfParams.y;
+    bool useQtsm = _ShadowBackendMode == 1u;
+    float texelWorldSize = 2.0f * faceDepth * (useQtsm ? _QtsmParams.y : _ShadowPcfParams.y);
     float normalOffset = _ShadowReceiverParams.x * texelWorldSize * sinTheta +
         _ShadowReceiverParams.y * clamp(depthStdDev, 0.0f, 0.25f);
     float3 biasedVec = lightVec + normal * normalOffset;
     float effectiveBias = _GSShadowBias + _ShadowPcfParams.z * texelWorldSize;
     float farFade = GS_ComputeSmoothFarFade(lightVec);
     float diskRadius = _ShadowPcfParams.x * texelWorldSize;
-    float centerVisibility = SampleGaussianPointShadowTapFrom(shadowCube, biasedVec, effectiveBias);
+    float centerVisibility = SampleGaussianPointShadowTapFrom(shadowCube, biasedVec, effectiveBias, includeMeshDepth);
     if (_ShadowPcfParams.w < 0.5f || diskRadius <= 1e-5f || dot(biasedVec, biasedVec) <= 1e-12f)
         return lerp(centerVisibility, 1.0f, farFade);
 
@@ -161,10 +271,10 @@ float SampleGaussianPointShadowReceiverPlaneFrom(TextureCube shadowCube, float3 
     float planeDistance = dot(biasedVec, normal);
     float planeWeight = smoothstep(0.05f, 0.25f, NdotL);
 
-    if (_ShadowBackendMode == 0u && _ShadowReceiverParams.z >= 0.5f && _ShadowReceiverParams.w > 1e-4f)
+    if (_ShadowBackendMode <= 1u && _ShadowReceiverParams.z >= 0.5f && _ShadowReceiverParams.w > 1e-4f)
     {
         float blockerDistance = 0.0f;
-        float blockerCount = 0.0f;
+        float blockerWeight = 0.0f;
         [unroll]
         for (int i = 1; i < 9; ++i)
         {
@@ -174,23 +284,35 @@ float SampleGaussianPointShadowReceiverPlaneFrom(TextureCube shadowCube, float3 
             float tapDepth = GS_GetLightFaceDepth(tap);
             if (tapDepth <= 1e-6f || tapDepth < _LightNearPlaneGS || tapDepth > _LightFarPlaneGS)
                 continue;
-            float rawDepth = shadowCube.SampleLevel(sampler_point_clamp, tap, 0).r;
-            if (GS_IsClearShadowDepth(rawDepth))
-                continue;
-            float mapDepth = GS_DecodeLightLinearDepth(rawDepth);
-            if (mapDepth < _LightFarPlaneGS && mapDepth + effectiveBias < tapDepth)
+            float blockerFaceDepth;
+            float occ;
+            if (useQtsm)
             {
-                // Convert face depths to distances before averaging blockers across cube faces.
-                blockerDistance += length(tap) * mapDepth / tapDepth;
-                blockerCount += 1.0f;
+                float tapVis = GS_SampleQtsmTap(tap, tapDepth, effectiveBias, includeMeshDepth, blockerFaceDepth);
+                occ = saturate(1.0f - tapVis);
+                if (occ <= 0.02f)
+                    continue;
             }
+            else
+            {
+                float rawDepth = shadowCube.SampleLevel(sampler_point_clamp, tap, 0).r;
+                if (GS_IsClearShadowDepth(rawDepth))
+                    continue;
+                blockerFaceDepth = GS_DecodeLightLinearDepth(rawDepth);
+                if (!(blockerFaceDepth < _LightFarPlaneGS && blockerFaceDepth + effectiveBias < tapDepth))
+                    continue;
+                occ = 1.0f;
+            }
+            // Convert face depths to distances before averaging blockers across cube faces.
+            blockerDistance += occ * length(tap) * blockerFaceDepth / tapDepth;
+            blockerWeight += occ;
         }
 
         float minRadius = min(0.5f * texelWorldSize, diskRadius);
         diskRadius = minRadius;
-        if (blockerCount > 0.0f)
+        if (blockerWeight > 0.0f)
         {
-            float avgBlocker = blockerDistance / blockerCount;
+            float avgBlocker = blockerDistance / blockerWeight;
             float penumbra = _ShadowReceiverParams.w * (length(biasedVec) - avgBlocker) / max(avgBlocker, 1e-4f);
             diskRadius = clamp(penumbra, minRadius, _ShadowPcfParams.x * texelWorldSize);
         }
@@ -205,7 +327,7 @@ float SampleGaussianPointShadowReceiverPlaneFrom(TextureCube shadowCube, float3 
             float2 offset = kGS_PcfOffsets9[i];
             float3 tap = biasedVec + diskRadius * (offset.x * diskX + offset.y * diskY);
             visibility += SampleGaussianPointShadowTapFrom(shadowCube,
-                GS_ProjectShadowTap(tap, normal, planeDistance, planeWeight), effectiveBias);
+                GS_ProjectShadowTap(tap, normal, planeDistance, planeWeight), effectiveBias, includeMeshDepth);
         }
         visibility *= 1.0f / 9.0f;
     }
@@ -217,7 +339,7 @@ float SampleGaussianPointShadowReceiverPlaneFrom(TextureCube shadowCube, float3 
             float2 offset = kGS_PcfOffsets17[i];
             float3 tap = biasedVec + diskRadius * (offset.x * diskX + offset.y * diskY);
             visibility += SampleGaussianPointShadowTapFrom(shadowCube,
-                GS_ProjectShadowTap(tap, normal, planeDistance, planeWeight), effectiveBias);
+                GS_ProjectShadowTap(tap, normal, planeDistance, planeWeight), effectiveBias, includeMeshDepth);
         }
         visibility *= 1.0f / 17.0f;
     }
@@ -226,7 +348,7 @@ float SampleGaussianPointShadowReceiverPlaneFrom(TextureCube shadowCube, float3 
 
 float SampleGaussianPointShadowReceiverPlane(float3 worldPos, float3 worldNormal, float depthStdDev, float2 pixelCoord)
 {
-    return SampleGaussianPointShadowReceiverPlaneFrom(_ShadowCubemap, worldPos, worldNormal, depthStdDev, pixelCoord);
+    return SampleGaussianPointShadowReceiverPlaneFrom(_ShadowCubemap, worldPos, worldNormal, depthStdDev, pixelCoord, true);
 }
 
 float SampleGaussianPointShadow(float3 worldPos, float3 worldNormal, float2 pixelCoord)
@@ -236,7 +358,7 @@ float SampleGaussianPointShadow(float3 worldPos, float3 worldNormal, float2 pixe
 
 float SampleGaussianSplatOnlyPointShadow(float3 worldPos, float3 worldNormal, float2 pixelCoord)
 {
-    return SampleGaussianPointShadowReceiverPlaneFrom(_SplatOnlyShadowCubemap, worldPos, worldNormal, 0.0f, pixelCoord);
+    return SampleGaussianPointShadowReceiverPlaneFrom(_SplatOnlyShadowCubemap, worldPos, worldNormal, 0.0f, pixelCoord, false);
 }
 
 #endif // GAUSSIAN_SHADOW_COMMON_HLSL

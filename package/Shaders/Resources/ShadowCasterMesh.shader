@@ -47,6 +47,35 @@ Shader "Hidden/Gaussian Splatting/ShadowCasterMesh"
             float alpha = lerp(_GSCutoutParams.z, _GSCutoutParams.w, texAlpha) * _GSCutoutParams.y;
             clip(alpha - _GSCutoutParams.x);
         }
+
+        struct v2fLinearDepth
+        {
+            float4 pos : SV_POSITION;
+            float2 uv : TEXCOORD0;
+            float faceDepth : TEXCOORD1;
+        };
+
+        v2fLinearDepth vertLinearDepth(appdata_base v)
+        {
+            v2fCutout cutout = vertCutout(v);
+            v2fLinearDepth o;
+            o.pos = cutout.pos;
+            o.uv = cutout.uv;
+            o.faceDepth = -UnityObjectToViewPos(v.vertex).z;
+            return o;
+        }
+
+        // Keep the full vertex signature so Unity binds the depth interpolator.
+        float fragLinearDepthOpaque(v2fLinearDepth i) : SV_Target
+        {
+            return i.faceDepth;
+        }
+
+        float fragLinearDepthCutout(v2fCutout i, float faceDepth : TEXCOORD1) : SV_Target
+        {
+            fragCutout(i);
+            return faceDepth;
+        }
         ENDCG
 
         Pass
@@ -108,6 +137,70 @@ Shader "Hidden/Gaussian Splatting/ShadowCasterMesh"
             CGPROGRAM
             #pragma vertex vertCutout
             #pragma fragment fragCutout
+            #pragma target 3.5
+            #pragma use_dxc
+            ENDCG
+        }
+
+        Pass
+        {
+            Name "MeshShadowLinearDepthOpaque"
+            Cull Back
+            ZWrite On
+            ZTest LEqual
+            ColorMask R
+
+            CGPROGRAM
+            #pragma vertex vertLinearDepth
+            #pragma fragment fragLinearDepthOpaque
+            #pragma target 3.5
+            #pragma use_dxc
+            ENDCG
+        }
+
+        Pass
+        {
+            Name "MeshShadowLinearDepthOpaqueTwoSided"
+            Cull Off
+            ZWrite On
+            ZTest LEqual
+            ColorMask R
+
+            CGPROGRAM
+            #pragma vertex vertLinearDepth
+            #pragma fragment fragLinearDepthOpaque
+            #pragma target 3.5
+            #pragma use_dxc
+            ENDCG
+        }
+
+        Pass
+        {
+            Name "MeshShadowLinearDepthCutout"
+            Cull Back
+            ZWrite On
+            ZTest LEqual
+            ColorMask R
+
+            CGPROGRAM
+            #pragma vertex vertLinearDepth
+            #pragma fragment fragLinearDepthCutout
+            #pragma target 3.5
+            #pragma use_dxc
+            ENDCG
+        }
+
+        Pass
+        {
+            Name "MeshShadowLinearDepthCutoutTwoSided"
+            Cull Off
+            ZWrite On
+            ZTest LEqual
+            ColorMask R
+
+            CGPROGRAM
+            #pragma vertex vertLinearDepth
+            #pragma fragment fragLinearDepthCutout
             #pragma target 3.5
             #pragma use_dxc
             ENDCG
