@@ -1,100 +1,18 @@
-# Gaussian Splatting playground in Unity
+[한국어](./readme.ko.md)
 
-SIGGRAPH 2023 had a paper "[**3D Gaussian Splatting for Real-Time Radiance Field Rendering**](https://repo-sam.inria.fr/fungraph/3d-gaussian-splatting/)" by Kerbl, Kopanas, Leimkühler, Drettakis
-that is really cool! Here's my visualizer / renderer of 3DGS for Unity.
+# Unity Gaussian Splatting with deferred point-light shadows
 
-![Screenshot](/docs/Images/shotOverview.jpg?raw=true "Screenshot")
+This fork builds on UnityGaussianSplatting v2.0.0 and supports Unity 6 URP 17, HDRP 14/17 and the Built-in Render Pipeline (BiRP). Place a binary 3DGS `.ply` or `.spz` (v1–v4) in `Assets/StreamingAssets` and drag it onto the **PLY / SPZ** field of a `GaussianSplatRenderer`. The renderer loads the file directly. Upstream v2 removed the built-in splat editor and `GaussianCutout`.
 
-Everything in this repository is based on that original gaussian splatting paper. Towards end of 2023, there's a ton of
-[new gaussian splatting research](https://github.com/MrNeRF/awesome-3D-gaussian-splatting) coming out; _none_ of that is in this project.
+Add `GaussianSplatRenderingOptions` to choose global multi-object sorting (**Sorted Blended**) or stochastic transparency with temporal reprojection. Shaders in [package/Shaders/Resources/](./package/Shaders/Resources/) load through `Resources.Load` without manual assignment or a build-stripping processor.
 
-:warning: Status as of 2026 November: I'm not planning any significant further development.
+## Set up point-light shadows
 
-:warning: The only platforms where this is known to work are the ones that use D3D12, Metal or Vulkan graphics APIs.
-PC (Windows on D3D12 or Vulkan), Mac (Metal), Linux (Vulkan) should work. Anything else I have not actually tested;
-it might work or it might not.
-- Some virtual reality devices reportedly work (reportedly HTC Vive, Varjo Aero, Quest 3 and Quest Pro). Some others might not
-  work, e.g. Apple Vision Pro. See [#17](https://github.com/aras-p/UnityGaussianSplatting/issues/17)
-- Anything using OpenGL or OpenGL ES: [#26](https://github.com/aras-p/UnityGaussianSplatting/issues/26)
-- WebGPU might work someday, but seems that today it does not quite have all the required graphics features yet: [#65](https://github.com/aras-p/UnityGaussianSplatting/issues/65)
-- Mobile may or might not work. Some iOS devices definitely do not work ([#72](https://github.com/aras-p/UnityGaussianSplatting/issues/72)),
-  some Androids do not work either ([#112](https://github.com/aras-p/UnityGaussianSplatting/issues/112))
+Add one standalone `GaussianSplatShadowRenderer` to a GameObject and assign a point light to `pointLight`. It collects all active `GaussianSplatRenderer` instances into a shared point-light shadow cubemap. The shadow component can live on its own GameObject. In URP, add `GaussianSplatURPFeature` to the renderer. In HDRP, add `GaussianSplatHDRPPass` to a Custom Pass Volume and set its injection point to **BeforeTransparent**. **AfterPostProcess** disables mesh shadow receiving.
 
-## Usage
+1. **Shadow caster.** Exact 3D ellipsoid depth with a back bias and core-preserving stochastic alpha retain dense splat centers. Tune `shadowMinOpacity`, `shadowMaxFloaterScale` and `shadowMaxFloaterOpacity` to filter floaters, and `shadowAlphaCutoff` to discard faint coverage.
+2. **Camera G-buffer.** Sorted mode writes two render targets. Continuous receiver-depth weighting (`receiverDepthAlphaCutoff`, `receiverDepthAlphaPower`) keeps faint foreground floaters from punching holes in background shadows. Stochastic + Temporal shades in linear space before accumulation and uses a private `D32_SFloat` depth target when needed.
+3. **Deferred resolve.** [GaussianDeferredShadow.shader](./package/Shaders/Resources/GaussianDeferredShadow.shader) reconstructs surface normals and applies receiver-plane, variance and normal bias. Interleaved gradient noise rotates Poisson samples for PCF/PCSS. An à-trous cross-bilateral filter denoises the shadows, with bilateral upsampling at half resolution. The composite supports shadow tint, smooth far fade and preservation of baked shadows. Use `debugViewMode` to inspect depth, normals, depth variance, raw shadows or denoised shadows.
+4. **Mesh interaction.** Opaque and cutout mesh casters inside the light AABB can shadow splats. Caster handling supports URP, BiRP and HDRP Lit, including HDRP shadow thresholds (`_UseShadowThreshold`, `_AlphaCutoffShadow`), alpha remapping (`_AlphaRemapMin`, `_AlphaRemapMax`) and `ShadowCastingMode.TwoSided`. Enable `enableMeshShadowReceiving` and adjust `meshShadowStrength` for splats to shadow meshes. This path samples a separate `_SplatOnlyShadowCubemap` and supports closest-sample MSAA depth resolve and single-pass or multipass XR.
 
-Download or clone this repository, open `projects/GaussianExample` (BiRP, 2022.3), `projects/GaussianExample-URP`
-(URP, 6000.0) or `projects/GaussianExample-HDRP` (HDRP, 6000.0) as a Unity project, and open `GSTestScene` scene in there.
-These should also work in Unity versions 6000.3, 6000.6 and 7000.0; perhaps some others too.
-
-Note that the project requires DX12 or Vulkan on Windows, i.e. **DX11 will not work**. This is
-**not tested at all on mobile/web**, and probably does not work there.
-
-Put a gaussian splat `.ply` or `.spz` file under `Assets/StreamingAssets` (for example,
-`Assets/StreamingAssets/bicycle.ply`). Have a GameObject with `GaussianSplatRenderer`
-component, and drag the file onto the **PLY / SPZ** field. `StreamingAssets` is convenient
-because files under that will automatically get included into player builds; the
-`GaussianSplatRenderer` source file path can be relative to streaming assets, current working
-directory, absolute filesystem path, or a URL.
-
-Add a `GaussianSplatRenderingOptions` component to any GameObject to change global rendering options
-(transparency method, temporal filtering, debug render mode and SH-only display).
-**Sorted Blended** is the default. **Stochastic** uses noisy alpha testing and depth writes without sorting;
-and can use several temporal filtering methods. Without an options component, defaults are used.
-
-Currently two file formats are supported:
-- PLY format from the original 3DGS paper (in the official paper models, the correct files
-  are under `point_cloud/iteration_*/point_cloud.ply`). It needs to be binary PLY file,
-  with all splat related properties being regular floats.
-- [Scaniverse SPZ](https://scaniverse.com/spz) format; versions 1-4, with SH degrees 0-3.
-  Antialiased files load with a warning; SPZ extensions are not supported.
-
-Optionally there can be a `[basename].json` file next to the PLY/SPZ file (e.g. `garden.json` for `garden.ply`), describing
-cameras, in format from the original paper. The inspector's **Cameras**
-selector then moves the main camera relative to the splat object.
-
-Additional documentation:
-
-* [Render Pipeline Integration](/docs/render-pipeline-integration.md)
-
-_That's it!_
-
-
-## Write-ups
-
-My own blog posts about all this:
-* [Gaussian Splatting is pretty cool!](https://aras-p.info/blog/2023/09/05/Gaussian-Splatting-is-pretty-cool/) (2023 Sep 5)
-* [Making Gaussian Splats smaller](https://aras-p.info/blog/2023/09/13/Making-Gaussian-Splats-smaller/) (2023 Sep 13)
-* [Making Gaussian Splats more smaller](https://aras-p.info/blog/2023/09/27/Making-Gaussian-Splats-more-smaller/) (2023 Sep 27)
-* [Gaussian Explosion](https://aras-p.info/blog/2023/12/08/Gaussian-explosion/) (2023 Dec 8)
-
-## Performance numbers:
-
-"bicycle" scene from the paper, with 6.1M splats and first camera, rendering at 1200x797 resolution:
-
-* Windows (NVIDIA RTX 3080 Ti):
-  * Official SBIR viewer: 7.4ms (135FPS). 4.8GB VRAM usage.
-  * Unity, DX12 or Vulkan: 6.3ms (158FPS) - 4.5ms rendering, 0.9ms sorting, 0.5ms splat view calc.
-* Mac (Apple M4 Max):
-  * Unity, Metal: 12.8ms (78FPS).
-
-At runtime, memory usage is 28 bytes per splat without SH, or 36/48/60 bytes for SH
-degrees 1/2/3 respectively.
-Besides this source data, rendering needs 44 bytes of GPU memory per splat in
-sorted blended mode, or 28 bytes in stochastic mode.
-
-
-## License and External Code Used
-
-The code I wrote for this is under MIT license. The project also uses several 3rd party libraries:
-
-- [WangXuan95/TinyZZZ](https://github.com/WangXuan95/TinyZZZ), MIT license, (c) 2025 WangXuan95.
-  The Zstandard decoder from there was ported to C#/Burst.
-- [zanders3/json](https://github.com/zanders3/json), MIT license, (c) 2018 Alex Parker.
-- "DeviceRadixSort" GPU sorting code contributed by Thomas Smith ([#82](https://github.com/aras-p/UnityGaussianSplatting/pull/82)).
-- Virtual Reality fixes contributed by [@ninjamode](https://github.com/ninjamode) based on
-  [Unity-VR-Gaussian-Splatting](https://github.com/ninjamode/Unity-VR-Gaussian-Splatting).
-
-However, keep in mind that the [license of the original paper implementation](https://github.com/graphdeco-inria/gaussian-splatting/blob/main/LICENSE.md)
-says that the official _training_ software for the Gaussian Splats is for educational / academic / non-commercial
-purpose; commercial usage requires getting license from INRIA. That is: even if this viewer / integration
-into Unity is just "MIT license", you need to separately consider *how* did you get your Gaussian Splat PLY files.
+Phase 4 reserves `_ShadowBackendMode` for a future quantile transmittance shadow map (QTSM) backend. The current backend uses stochastic depth.
