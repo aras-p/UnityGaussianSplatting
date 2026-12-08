@@ -146,7 +146,8 @@ namespace GaussianSplatting.Runtime
         private Material m_MeshShadowCasterMaterial;
         private readonly List<Renderer> m_MeshCasterScratch = new();
         private readonly List<Material> m_MeshMaterialScratch = new();
-        private int m_MeshCasterHash, m_PreviousMeshCasterHash;
+        private int m_MeshCasterHash, m_PreviousMeshCasterHash, m_BakeVersion;
+        private MaterialPropertyBlock m_CasterMpbScratch;
         private bool m_ShadowCubemapValid;
         private Material m_DeferredShadowMaterial;
         private Material m_ShadowCasterMaterial;
@@ -249,7 +250,6 @@ namespace GaussianSplatting.Runtime
         private static readonly int s_ShadowReceiverParamsID = Shader.PropertyToID("_ShadowReceiverParams");
         private static readonly int s_ShadowTintColorID = Shader.PropertyToID("_ShadowTintColor");
         private static readonly int s_GaussianDepthRTID = Shader.PropertyToID("_GaussianDepthRT");
-        private static readonly int s_GSCameraDepthTextureID = Shader.PropertyToID("_GSCameraDepthTexture");
         internal static readonly int CompositeViewportId = Shader.PropertyToID("_GSCompositeViewport");
         private static readonly int s_GSDepthRTScaleID = Shader.PropertyToID("_GSDepthRTScale");
         private static readonly int s_GSShadowMaskScaleID = Shader.PropertyToID("_GSShadowMaskScale");
@@ -258,7 +258,13 @@ namespace GaussianSplatting.Runtime
         private static readonly int s_GSCameraInvVPID = Shader.PropertyToID("_GSCameraInvVP");
         private static readonly int s_GSSceneDepthInvProjID = Shader.PropertyToID("_GSSceneDepthInvProj");
         private static readonly int s_GSSceneDepthInvVPID = Shader.PropertyToID("_GSSceneDepthInvVP");
-        private static readonly int s_GSMsaaDepthTextureID = Shader.PropertyToID("_GSMsaaDepthTexture");
+        private static readonly int s_CutoutMapID = Shader.PropertyToID("_GSCutoutMap");
+        private static readonly int s_CutoutMapSTID = Shader.PropertyToID("_GSCutoutMap_ST");
+        private static readonly int s_CutoutParamsID = Shader.PropertyToID("_GSCutoutParams");
+        private static readonly (string Map, string ST)[] s_CutoutMaps =
+        {
+            ("_BaseMap", "_BaseMap_ST"), ("_BaseColorMap", "_BaseColorMap_ST"), ("_MainTex", "_MainTex_ST")
+        };
         private static readonly int s_GSCameraPosID = Shader.PropertyToID("_GSCameraPos");
         private static readonly int s_GSShadowDenoiseParamsID = Shader.PropertyToID("_GSShadowDenoiseParams");
         private static readonly int s_GSDebugViewModeID = Shader.PropertyToID("_GSDebugViewMode");
@@ -329,6 +335,7 @@ namespace GaussianSplatting.Runtime
             lightRange = Mathf.Max(0.1f, lightRange);
             attenuationSoftening = Mathf.Max(0.01f, attenuationSoftening);
             shadowMinOpacity = Mathf.Clamp(shadowMinOpacity, 0.01f, 0.9f);
+            shadowAlphaCutoff = Mathf.Clamp(shadowAlphaCutoff, 0.004f, 0.99f);
             shadowSolidOpacity = Mathf.Clamp(shadowSolidOpacity, 0.1f, 1.0f);
             shadowBackfaceBias = Mathf.Clamp(shadowBackfaceBias, 0.0f, 1.5f);
             shadowMaxBackfacePush = Mathf.Clamp(shadowMaxBackfacePush, 0.0f, 0.5f);
@@ -417,7 +424,7 @@ namespace GaussianSplatting.Runtime
         public void RenderShadowFacesURP(CommandBuffer cmd, RenderTexture shadowCubemap) =>
             RenderShadowFaces(cmd, shadowCubemap, drawMeshCasters: false);
 
-        internal void RenderShadowFaces(CommandBuffer cmd, RenderTexture shadowCubemap, bool drawMeshCasters = true)
+        internal void RenderShadowFaces(CommandBuffer cmd, RenderTexture shadowCubemap, bool drawMeshCasters = true, bool restoreInvertCulling = false)
         {
             m_ShadowCubemapValid = false;
             if (!HasValidLightSource || !HasValidSplatSources || !HasValidShadowCasterSetup || !CanAllocateShadowBuffers()) return;
@@ -470,6 +477,39 @@ namespace GaussianSplatting.Runtime
             m_ShadowMpb.SetFloat(s_LightFarPlaneID_Main, far);
             m_ShadowMpb.SetFloat(s_ShadowAlphaCutoffID, shadowAlphaCutoff);
 
+            bool castMeshes = drawMeshCasters && enableMeshShadowCasting;
+            if (castMeshes)
+                CollectLightMeshCasters(EffectiveLightTransform.position, far, out m_MeshCasterHash);
+            bool hasMeshCasters = castMeshes && m_MeshCasterScratch.Count > 0;
+            bool canCopyWholeCubemap = (SystemInfo.copyTextureSupport & CopyTextureSupport.Basic) != 0;
+            if (hasMeshCasters)
+            {
+                if (!m_SplatOnlyShadowCubemapRT || !m_SplatOnlyShadowCubemapRT.IsCreated() ||
+                    !m_SplatOnlyShadowCubemapRT.descriptor.Equals(shadowCubemap.descriptor))
+                {
+                    ReleaseSplatOnlyCubemap();
+                    m_SplatOnlyShadowCubemapRT = new RenderTexture(shadowCubemap.descriptor)
+                    {
+                        filterMode = FilterMode.Point, wrapMode = TextureWrapMode.Clamp,
+                        name = "GS_SplatOnlyShadowCubemap", hideFlags = HideFlags.HideAndDontSave
+                    };
+                    if (!m_SplatOnlyShadowCubemapRT.Create())
+                        return;
+                }
+            }
+            else
+                ReleaseSplatOnlyCubemap();
+
+            var faceViewport = new Rect(0, 0, shadowCubemap.width, shadowCubemap.height);
+            void DrawSplatFace(RenderTexture target, CubemapFace face)
+            {
+                cmd.SetRenderTarget(target, 0, face);
+                cmd.SetViewport(faceViewport);
+                cmd.ClearRenderTarget(true, false, Color.clear, 1.0f);
+                cmd.DrawProceduralIndirect(quadIdxBuf, Matrix4x4.identity, m_ShadowCasterMaterial, 0,
+                    MeshTopology.Triangles, m_LightIndirectArgsBuffer, 0, m_ShadowMpb);
+            }
+
             for (int i = 0; i < 6; ++i)
             {
                 cmd.BeginSample(s_ProfDrawFaceMarkers[i]);
@@ -493,38 +533,16 @@ namespace GaussianSplatting.Runtime
                     offset += gs.splatCount;
                 }
 
-                cmd.SetRenderTarget(shadowCubemap, 0, face);
-                cmd.SetViewport(new Rect(0, 0, shadowCubemap.width, shadowCubemap.height));
-                cmd.ClearRenderTarget(true, false, Color.clear, 1.0f);
-                cmd.DrawProceduralIndirect(quadIdxBuf, Matrix4x4.identity, m_ShadowCasterMaterial, 0,
-                    MeshTopology.Triangles, m_LightIndirectArgsBuffer, 0, m_ShadowMpb);
+                DrawSplatFace(shadowCubemap, face);
+                if (hasMeshCasters && !canCopyWholeCubemap)
+                    DrawSplatFace(m_SplatOnlyShadowCubemapRT, face);
                 cmd.EndSample(s_ProfDrawFaceMarkers[i]);
             }
 
-            bool castMeshes = drawMeshCasters && enableMeshShadowCasting;
-            if (castMeshes)
-                CollectLightMeshCasters(EffectiveLightTransform.position, far, out m_MeshCasterHash);
-            if (castMeshes && m_MeshCasterScratch.Count > 0)
-            {
-                if (!m_SplatOnlyShadowCubemapRT || !m_SplatOnlyShadowCubemapRT.IsCreated() ||
-                    !m_SplatOnlyShadowCubemapRT.descriptor.Equals(shadowCubemap.descriptor))
-                {
-                    ReleaseSplatOnlyCubemap();
-                    m_SplatOnlyShadowCubemapRT = new RenderTexture(shadowCubemap.descriptor)
-                    {
-                        filterMode = FilterMode.Point, wrapMode = TextureWrapMode.Clamp,
-                        name = "GS_SplatOnlyShadowCubemap", hideFlags = HideFlags.HideAndDontSave
-                    };
-                    if (!m_SplatOnlyShadowCubemapRT.Create())
-                        return;
-                }
-                for (int face = 0; face < 6; ++face)
-                    cmd.CopyTexture(shadowCubemap, face, 0, m_SplatOnlyShadowCubemapRT, face, 0);
-            }
-            else
-                ReleaseSplatOnlyCubemap();
+            if (hasMeshCasters && canCopyWholeCubemap)
+                cmd.CopyTexture(shadowCubemap, m_SplatOnlyShadowCubemapRT);
 
-            var meshShader = castMeshes && m_MeshCasterScratch.Count > 0 ? ResolveMeshShadowCasterShader() : null;
+            var meshShader = hasMeshCasters ? ResolveMeshShadowCasterShader() : null;
             if (meshShader && (!m_MeshShadowCasterMaterial || m_MeshShadowCasterMaterial.shader != meshShader))
             {
                 DestroyResource(m_MeshShadowCasterMaterial);
@@ -533,16 +551,14 @@ namespace GaussianSplatting.Runtime
             if (meshShader)
             {
                 var rawLightProj = Matrix4x4.Perspective(90f, 1f, near, far);
-                bool isHdrp = false;
-#if GS_ENABLE_HDRP
-                isHdrp = GraphicsSettings.currentRenderPipeline is UnityEngine.Rendering.HighDefinition.HDRenderPipelineAsset;
-#endif
+                // Cubemap face views have the opposite handedness of a regular camera view.
+                cmd.SetInvertCulling(true);
                 for (int i = 0; i < 6; ++i)
                 {
                     var face = (CubemapFace)i;
                     var view = GetLightViewMatrixForFace(face);
                     cmd.SetRenderTarget(shadowCubemap, 0, face);
-                    cmd.SetViewport(new Rect(0, 0, shadowCubemap.width, shadowCubemap.height));
+                    cmd.SetViewport(faceViewport);
                     cmd.SetViewProjectionMatrices(view, rawLightProj);
                     foreach (var caster in m_MeshCasterScratch)
                     {
@@ -555,30 +571,27 @@ namespace GaussianSplatting.Runtime
                             var material = sub < m_MeshMaterialScratch.Count ? m_MeshMaterialScratch[sub] : null;
                             if (material && material.renderQueue >= (int)RenderQueue.Transparent)
                                 continue;
+                            bool twoSided = caster.shadowCastingMode == ShadowCastingMode.TwoSided || IsDoubleSided(material);
                             if (!IsAlphaClipped(material))
                             {
-                                cmd.DrawRenderer(caster, m_MeshShadowCasterMaterial, sub, 0);
+                                cmd.DrawRenderer(caster, m_MeshShadowCasterMaterial, sub, twoSided ? 1 : 0);
                                 continue;
                             }
 
-                            // shortcut: HDRP cutouts need HDRP's per-face shader constants before using their native pass.
-                            if (isHdrp)
-                                continue;
-                            int shadowPass = material.FindPass("ShadowCaster");
-                            if (shadowPass < 0)
-                                continue;
-                            cmd.EnableShaderKeyword("_CASTING_PUNCTUAL_LIGHT_SHADOW");
-                            cmd.SetGlobalVector("_LightPosition", EffectiveLightTransform.position);
-                            cmd.SetGlobalVector("_ShadowBias", Vector4.zero);
-                            cmd.DrawRenderer(caster, material, sub, shadowPass);
-                            cmd.DisableShaderKeyword("_CASTING_PUNCTUAL_LIGHT_SHADOW");
+                            ResolveCutoutInputs(caster, sub, material, out var map, out var st, out var cutoff, out var baseAlpha);
+                            cmd.SetGlobalTexture(s_CutoutMapID, map ? map : Texture2D.whiteTexture);
+                            cmd.SetGlobalVector(s_CutoutMapSTID, st);
+                            cmd.SetGlobalVector(s_CutoutParamsID, new Vector4(cutoff, baseAlpha, 0f, 0f));
+                            cmd.DrawRenderer(caster, m_MeshShadowCasterMaterial, sub, twoSided ? 3 : 2);
                         }
                     }
                 }
+                cmd.SetInvertCulling(restoreInvertCulling);
             }
             m_SharedDataDirty = false;
             m_LightDirty = false;
             m_ShadowCubemapValid = true;
+            m_BakeVersion++;
             m_IdleFramesSinceBake = 0;
             m_LastShadowFrame = Time.renderedFrameCount;
             UpdatePreviousSettings(castMeshes);
@@ -677,16 +690,29 @@ namespace GaussianSplatting.Runtime
             m_DeferredShadowMaterial = null;
         }
 
-        internal bool DispatchResolveMsaaDepth(CommandBuffer cmd, RenderTargetIdentifier msaaDepthRT,
-            RenderTargetIdentifier resolvedDepthRT, Vector2Int size)
+        internal bool DispatchExtractSceneDepth(CommandBuffer cmd, RenderTargetIdentifier srcDepth, TextureDimension srcDim,
+            bool isMsaa, int arraySlice, RenderTargetIdentifier dstDepth2D, Vector2Int size) =>
+            DispatchExtractSceneDepth(cmd, GetOrCreateDeferredShadowMaterial(), srcDepth, srcDim, isMsaa, arraySlice, dstDepth2D, size);
+
+        internal static bool DispatchExtractSceneDepth(CommandBuffer cmd, Material deferredMat, RenderTargetIdentifier srcDepth,
+            TextureDimension srcDim, bool isMsaa, int arraySlice, RenderTargetIdentifier dstDepth2D, Vector2Int size)
         {
-            var mat = GetOrCreateDeferredShadowMaterial();
-            if (!mat)
+            if (!deferredMat)
                 return false;
-            cmd.SetGlobalTexture(s_GSMsaaDepthTextureID, msaaDepthRT);
-            cmd.SetRenderTarget(resolvedDepthRT);
-            cmd.SetViewport(new Rect(0, 0, size.x, size.y));
-            cmd.DrawProcedural(Matrix4x4.identity, mat, 6, MeshTopology.Triangles, 3, 1);
+
+            // Unity represents multisampled arrays as Tex2DArray with separate MSAA state.
+            bool isArray = srcDim == TextureDimension.Tex2DArray;
+            int pass = isMsaa ? (isArray ? 7 : 6) : (isArray ? 8 : 9);
+            if (deferredMat.passCount <= pass)
+                return false;
+
+            int sourceId = isMsaa
+                ? (isArray ? GaussianSplatRenderer.Props.MsaaDepthArrayTexture : GaussianSplatRenderer.Props.MsaaDepthTexture)
+                : (isArray ? GaussianSplatRenderer.Props.DepthArrayTexture : GaussianSplatRenderer.Props.CameraDepthTexture);
+            cmd.SetGlobalTexture(sourceId, srcDepth);
+            if (isArray)
+                cmd.SetGlobalInteger(GaussianSplatRenderer.Props.DepthArraySlice, Mathf.Max(0, arraySlice));
+            DrawFullscreenPass(cmd, deferredMat, pass, dstDepth2D, size);
             return true;
         }
 
@@ -695,6 +721,21 @@ namespace GaussianSplatting.Runtime
             RenderTargetIdentifier shadowTempRT, RenderTargetIdentifier fullResShadowMaskRT, RenderTargetIdentifier targetColorRT,
             RenderTargetIdentifier cameraDepthRT, Vector2 depthRtScale, Vector2Int viewportSize, Vector2 shadowMaskScale, Vector2Int shadowMaskSize,
             bool allowMeshReceive = true, Vector2Int? targetViewportSize = null, Matrix4x4? sceneDepthProjMatrix = null)
+        {
+            if (!DispatchDeferredShadowMask(cmd, cam, viewMatrix, gpuProjMatrix, depthRT, shadowMaskRT, shadowTempRT,
+                    fullResShadowMaskRT, depthRtScale, viewportSize, shadowMaskScale, shadowMaskSize, sceneDepthProjMatrix))
+                return false;
+            if (DispatchDeferredDebugView(cmd, targetColorRT, viewportSize, targetViewportSize))
+                return true;
+            if (allowMeshReceive)
+                DispatchMeshReceiveShadow(cmd, splatRT, cameraDepthRT, targetColorRT, viewportSize);
+            return false;
+        }
+
+        internal bool DispatchDeferredShadowMask(CommandBuffer cmd, Camera cam, Matrix4x4 viewMatrix, Matrix4x4 gpuProjMatrix,
+            RenderTargetIdentifier depthRT, RenderTargetIdentifier shadowMaskRT, RenderTargetIdentifier shadowTempRT,
+            RenderTargetIdentifier fullResShadowMaskRT, Vector2 depthRtScale, Vector2Int viewportSize, Vector2 shadowMaskScale,
+            Vector2Int shadowMaskSize, Matrix4x4? sceneDepthProjMatrix = null)
         {
             var mat = GetOrCreateDeferredShadowMaterial();
             if (!mat)
@@ -705,11 +746,7 @@ namespace GaussianSplatting.Runtime
             var cameraToWorld = viewMatrix.inverse;
             Vector3 pos = cameraToWorld.GetColumn(3);
             var effectiveSceneProj = sceneDepthProjMatrix ?? gpuProjMatrix;
-            var finalViewport = targetViewportSize ?? viewportSize;
-            cmd.SetGlobalTexture(GaussianSplatRenderer.Props.GaussianSplatRT, splatRT);
             cmd.SetGlobalTexture(s_GaussianDepthRTID, depthRT);
-            if (allowMeshReceive && enableMeshShadowReceiving)
-                cmd.SetGlobalTexture(s_GSCameraDepthTextureID, cameraDepthRT);
             cmd.SetGlobalVector(s_GSDepthRTScaleID, new Vector4(depthRtScale.x, depthRtScale.y, viewportSize.x, viewportSize.y));
             cmd.SetGlobalVector(s_GSShadowMaskScaleID, new Vector4(shadowMaskScale.x, shadowMaskScale.y, shadowMaskSize.x, shadowMaskSize.y));
             cmd.SetGlobalMatrix(s_GSCameraInvProjID, gpuProjMatrix.inverse);
@@ -721,39 +758,96 @@ namespace GaussianSplatting.Runtime
             cmd.SetGlobalVector(s_GSShadowDenoiseParamsID, new Vector4(denoiserDepthSigma, denoiserNormalPower, meshShadowStrength, 0f));
             cmd.SetGlobalInteger(s_GSDebugViewModeID, (int)debugViewMode);
 
-            void DrawPass(int pass, RenderTargetIdentifier target, Vector2Int size)
-            {
-                cmd.SetRenderTarget(target);
-                cmd.SetViewport(new Rect(0, 0, size.x, size.y));
-                cmd.DrawProcedural(Matrix4x4.identity, mat, pass, MeshTopology.Triangles, 3, 1);
-            }
-
-            DrawPass(0, shadowMaskRT, shadowMaskSize);
+            DrawFullscreenPass(cmd, mat, 0, shadowMaskRT, shadowMaskSize);
             if (enableDenoiser && debugViewMode != ShadowDebugViewMode.RawShadow)
             {
                 cmd.SetGlobalTexture(s_GSShadowSourceRTID, shadowMaskRT);
-                DrawPass(1, shadowTempRT, shadowMaskSize);
+                DrawFullscreenPass(cmd, mat, 1, shadowTempRT, shadowMaskSize);
                 cmd.SetGlobalTexture(s_GSShadowSourceRTID, shadowTempRT);
-                DrawPass(2, shadowMaskRT, shadowMaskSize);
+                DrawFullscreenPass(cmd, mat, 2, shadowMaskRT, shadowMaskSize);
             }
             if (halfResShadow && shadowMaskSize != viewportSize)
             {
                 cmd.SetGlobalTexture(s_GSShadowSourceRTID, shadowMaskRT);
-                DrawPass(3, fullResShadowMaskRT, viewportSize);
+                DrawFullscreenPass(cmd, mat, 3, fullResShadowMaskRT, viewportSize);
                 cmd.SetGlobalTexture(s_ShadowMaskRTID, fullResShadowMaskRT);
             }
             else cmd.SetGlobalTexture(s_ShadowMaskRTID, shadowMaskRT);
 
-            if (debugViewMode != ShadowDebugViewMode.None)
-            {
-                cmd.SetGlobalVector(CompositeViewportId, new Vector4(finalViewport.x, finalViewport.y, viewportSize.x, viewportSize.y));
-                DrawPass(5, targetColorRT, finalViewport);
-                cmd.SetGlobalVector(CompositeViewportId, Vector4.zero);
-                return true;
-            }
-            if (allowMeshReceive && enableMeshShadowReceiving && meshShadowStrength > 1e-4f)
-                DrawPass(4, targetColorRT, viewportSize);
-            return false;
+            return true;
+        }
+
+        internal bool DispatchDeferredDebugView(CommandBuffer cmd, RenderTargetIdentifier targetColorRT, Vector2Int viewportSize,
+            Vector2Int? targetViewportSize = null, int targetSlice = -1)
+        {
+            if (debugViewMode == ShadowDebugViewMode.None)
+                return false;
+            var mat = GetOrCreateDeferredShadowMaterial();
+            if (!mat)
+                return false;
+
+            var finalViewport = targetViewportSize ?? viewportSize;
+            cmd.SetGlobalVector(CompositeViewportId, new Vector4(finalViewport.x, finalViewport.y, viewportSize.x, viewportSize.y));
+            DrawFullscreenPass(cmd, mat, 5, targetColorRT, finalViewport, targetSlice);
+            cmd.SetGlobalVector(CompositeViewportId, Vector4.zero);
+            return true;
+        }
+
+        internal void DispatchMeshReceiveShadow(CommandBuffer cmd, RenderTargetIdentifier splatRT,
+            RenderTargetIdentifier cameraDepth2DRT, RenderTargetIdentifier targetColorRT, Vector2Int viewportSize, int targetSlice = -1)
+        {
+            if (!enableMeshShadowReceiving || meshShadowStrength <= 1e-4f)
+                return;
+            var mat = GetOrCreateDeferredShadowMaterial();
+            if (!mat)
+                return;
+
+            cmd.SetGlobalTexture(GaussianSplatRenderer.Props.GaussianSplatRT, splatRT);
+            cmd.SetGlobalTexture(GaussianSplatRenderer.Props.CameraDepthTexture, cameraDepth2DRT);
+            DrawFullscreenPass(cmd, mat, 4, targetColorRT, viewportSize, targetSlice);
+        }
+
+        static void DrawFullscreenPass(CommandBuffer cmd, Material material, int pass, RenderTargetIdentifier target, Vector2Int size, int slice = -1)
+        {
+            if (slice >= 0)
+                cmd.SetRenderTarget(target, 0, CubemapFace.Unknown, slice);
+            else
+                cmd.SetRenderTarget(target);
+            cmd.SetViewport(new Rect(0, 0, size.x, size.y));
+            cmd.DrawProcedural(Matrix4x4.identity, material, pass, MeshTopology.Triangles, 3, 1);
+        }
+
+        internal int GetTemporalShadowHash()
+        {
+            var hash = new System.HashCode();
+            hash.Add(m_BakeVersion);
+            hash.Add(EffectiveLightTransform.position);
+            hash.Add(GetEffectiveNearPlane());
+            hash.Add(GetEffectiveFarPlane());
+            hash.Add(GetEffectiveAttenuationRange());
+            hash.Add(lightBrightness);
+            hash.Add(shadowBrightness);
+            hash.Add(shadowTintColor);
+            hash.Add(bakedShadowPreserve);
+            hash.Add(shadowBias);
+            hash.Add(pcfFilterRadius);
+            hash.Add(shadowSoftnessQuality);
+            hash.Add(shadowDistanceBiasScale);
+            hash.Add(shadowNormalBias);
+            hash.Add(shadowVarianceBias);
+            hash.Add(enablePCSS);
+            hash.Add(lightRadius);
+            hash.Add(enableDistanceAttenuation);
+            hash.Add(attenuationSoftening);
+            hash.Add(shadowFarFadeStart);
+            hash.Add(enableDenoiser);
+            hash.Add(denoiserDepthSigma);
+            hash.Add(denoiserNormalPower);
+            hash.Add(halfResShadow);
+            hash.Add(pointLight ? (pointLight.color, pointLight.intensity, pointLight.useColorTemperature, pointLight.colorTemperature) : default);
+            hash.Add(syncUnityLightSettings);
+            hash.Add(useLinearLighting);
+            return hash.ToHashCode();
         }
 
         static (int, int, GraphicsBuffer, GraphicsBuffer, float, float) GeometryState(GaussianSplatRenderer gs) =>
@@ -781,6 +875,53 @@ namespace GaussianSplatting.Runtime
              (material.HasProperty("_AlphaClip") && material.GetFloat("_AlphaClip") > 0.5f) ||
              (material.HasProperty("_AlphaCutoffEnable") && material.GetFloat("_AlphaCutoffEnable") > 0.5f));
 
+        private static bool IsDoubleSided(Material material) => material &&
+            ((material.HasProperty("_Cull") && material.GetFloat("_Cull") < 0.5f) ||
+             (material.HasProperty("_DoubleSidedEnable") && material.GetFloat("_DoubleSidedEnable") > 0.5f));
+
+        private void ResolveCutoutInputs(Renderer caster, int submeshIndex, Material material, out Texture map, out Vector4 st,
+            out float cutoff, out float baseAlpha)
+        {
+            MaterialPropertyBlock properties = null;
+            if (caster.HasPropertyBlock())
+            {
+                properties = m_CasterMpbScratch ??= new MaterialPropertyBlock();
+                caster.GetPropertyBlock(properties, submeshIndex);
+                if (properties.isEmpty)
+                    caster.GetPropertyBlock(properties);
+            }
+
+            map = Texture2D.whiteTexture;
+            st = new Vector4(1f, 1f, 0f, 0f);
+            foreach (var property in s_CutoutMaps)
+            {
+                bool materialHasMap = material.HasProperty(property.Map);
+                bool blockHasMap = properties != null && properties.HasTexture(property.Map);
+                if (!materialHasMap && !blockHasMap)
+                    continue;
+
+                map = blockHasMap ? properties.GetTexture(property.Map) : material.GetTexture(property.Map);
+                if (properties != null && properties.HasVector(property.ST))
+                    st = properties.GetVector(property.ST);
+                else if (materialHasMap)
+                {
+                    var scale = material.GetTextureScale(property.Map);
+                    var offset = material.GetTextureOffset(property.Map);
+                    st = new Vector4(scale.x, scale.y, offset.x, offset.y);
+                }
+                break;
+            }
+
+            cutoff = properties != null && properties.HasFloat("_Cutoff") ? properties.GetFloat("_Cutoff")
+                : properties != null && properties.HasFloat("_AlphaCutoff") ? properties.GetFloat("_AlphaCutoff")
+                : material.HasProperty("_Cutoff") ? material.GetFloat("_Cutoff")
+                : material.HasProperty("_AlphaCutoff") ? material.GetFloat("_AlphaCutoff") : 0.5f;
+            baseAlpha = properties != null && properties.HasColor("_BaseColor") ? properties.GetColor("_BaseColor").a
+                : properties != null && properties.HasColor("_Color") ? properties.GetColor("_Color").a
+                : material.HasProperty("_BaseColor") ? material.GetColor("_BaseColor").a
+                : material.HasProperty("_Color") ? material.GetColor("_Color").a : 1f;
+        }
+
         private void CollectLightMeshCasters(Vector3 lightPos, float far, out int stateHash)
         {
             m_MeshCasterScratch.Clear();
@@ -796,19 +937,18 @@ namespace GaussianSplatting.Runtime
                 m_MeshCasterScratch.Add(caster);
                 caster.GetSharedMaterials(m_MeshMaterialScratch);
                 var materialHash = new System.HashCode();
-                foreach (var material in m_MeshMaterialScratch)
+                for (int sub = 0; sub < mesh.subMeshCount; ++sub)
                 {
-                    if (material)
+                    var material = sub < m_MeshMaterialScratch.Count ? m_MeshMaterialScratch[sub] : null;
+                    bool twoSided = caster.shadowCastingMode == ShadowCastingMode.TwoSided || IsDoubleSided(material);
+                    bool alphaClip = IsAlphaClipped(material);
+                    materialHash.Add(System.HashCode.Combine(material ? material.GetInstanceID() : 0,
+                        material ? material.shader : null, material ? material.renderQueue : 0, twoSided, alphaClip));
+                    if (alphaClip)
                     {
-                        bool alphaClip = IsAlphaClipped(material);
-                        materialHash.Add(System.HashCode.Combine(material.GetInstanceID(), material.shader, material.renderQueue, alphaClip));
-                        if (alphaClip && material.HasProperty("_Cutoff"))
-                            materialHash.Add(material.GetFloat("_Cutoff"));
-                        if (alphaClip && material.HasProperty("_AlphaCutoff"))
-                            materialHash.Add(material.GetFloat("_AlphaCutoff"));
+                        ResolveCutoutInputs(caster, sub, material, out var map, out var st, out var cutoff, out var baseAlpha);
+                        materialHash.Add(System.HashCode.Combine(map ? map.GetInstanceID() : 0, st, cutoff, baseAlpha));
                     }
-                    else
-                        materialHash.Add(0);
                 }
                 // Unsorted scene queries can return static casters in a different order.
                 stateHash = unchecked(stateHash + System.HashCode.Combine(caster.GetInstanceID(), caster.transform.localToWorldMatrix,

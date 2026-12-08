@@ -175,6 +175,7 @@ namespace GaussianSplatting.Runtime
         {
             cmd.SetGlobalInteger(GaussianSplatRenderer.Props.ShadowEnabled, 0);
             cmd.SetGlobalInteger(GaussianSplatRenderer.Props.UseGBufferDepth, 0);
+            cmd.SetGlobalInteger(GaussianSplatRenderer.Props.SplatAlreadyLit, 0);
             var dummy = GetDummyShadowCubemap();
             cmd.SetGlobalTexture(GaussianSplatRenderer.Props.ShadowCubemap, dummy);
             cmd.SetGlobalTexture(GaussianSplatRenderer.Props.SplatOnlyShadowCubemap, dummy);
@@ -656,6 +657,11 @@ namespace GaussianSplatting.Runtime
             public static readonly int GaussianDepthRT = Shader.PropertyToID("_GaussianDepthRT");
             public static readonly int UseGBufferDepth = Shader.PropertyToID("_GSUseGBufferDepth");
             public static readonly int CameraDepthTexture = Shader.PropertyToID("_GSCameraDepthTexture");
+            public static readonly int SplatAlreadyLit = Shader.PropertyToID("_GSSplatAlreadyLit");
+            public static readonly int MsaaDepthTexture = Shader.PropertyToID("_GSMsaaDepthTexture");
+            public static readonly int MsaaDepthArrayTexture = Shader.PropertyToID("_GSMsaaDepthArrayTexture");
+            public static readonly int DepthArrayTexture = Shader.PropertyToID("_GSDepthArrayTexture");
+            public static readonly int DepthArraySlice = Shader.PropertyToID("_GSDepthArraySlice");
             public static readonly int CameraZBufferParams = Shader.PropertyToID("_GSCameraZBufferParams");
             public static readonly int SoftDepthOrthoParams = Shader.PropertyToID("_GSSoftDepthOrthoParams");
             public static readonly int SrcBlend = Shader.PropertyToID("_SrcBlend");
