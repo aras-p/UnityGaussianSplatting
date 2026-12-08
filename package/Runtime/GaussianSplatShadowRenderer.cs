@@ -63,8 +63,9 @@ namespace GaussianSplatting.Runtime
         public bool releaseTransientBuffersWhenStatic = false;
 
         [Header("볼류메트릭 캐스터 & 플로터 필터 (Volumetric Caster)")]
-        [Tooltip("현재 확률적 깊이 방식만 지원합니다.")]
-        [HideInInspector] public ShadowBackendMode shadowBackendMode = ShadowBackendMode.StochasticDepth;
+        [Tooltip("Quantile Transmittance stores layered splat opacity. Stochastic Depth samples a depth cubemap.")]
+        public ShadowBackendMode shadowBackendMode = ShadowBackendMode.QuantileTransmittance;
+        [SerializeField, HideInInspector] private int m_ShadowSettingsVersion = 0;
         [Range(0.01f, 0.9f), Tooltip("그림자를 드리우는 최소 불투명도입니다.")]
         public float shadowMinOpacity = 0.10f;
         [Range(0.1f, 1.0f), Tooltip("이 불투명도부터 표면을 불투명하게 처리합니다.")]
@@ -79,9 +80,9 @@ namespace GaussianSplatting.Runtime
         public float shadowMaxFloaterOpacity = 0.45f;
 
         [Range(0.0f, 0.9f), Tooltip("카메라 측 깊이 G-Buffer 누적에서 제외할 최소 스플랫 알파입니다. 공중 미세 플로터가 뒤쪽 그림자를 가리는 현상을 방지합니다.")]
-        public float receiverDepthAlphaCutoff = 0.18f;
+        public float receiverDepthAlphaCutoff = 0.0f;
         [Range(0.5f, 4.0f), Tooltip("카메라 측 깊이 G-Buffer 누적 가중치 지수입니다. 값이 클수록 불투명 표면에 깊이가 더 강하게 밀착됩니다.")]
-        public float receiverDepthAlphaPower = 1.5f;
+        public float receiverDepthAlphaPower = 1.0f;
 
         [Header("지연 그림자 & 디노이저 (Deferred Shadow & Denoiser)")]
         [Range(0.0f, 4.0f), Tooltip("표면 기울기에 따른 깊이 보정량입니다.")]
@@ -97,7 +98,7 @@ namespace GaussianSplatting.Runtime
         [Range(0.002f, 0.2f), Tooltip("필터가 허용하는 깊이 차이입니다.")]
         public float denoiserDepthSigma = 0.025f;
         [Range(1.0f, 64.0f), Tooltip("법선 방향 차이에 대한 필터 민감도입니다.")]
-        public float denoiserNormalPower = 16.0f;
+        public float denoiserNormalPower = 6.0f;
         [Tooltip("가로와 세로 해상도를 절반으로 줄여 그림자를 계산합니다.")]
         public bool halfResShadow = false;
 
@@ -126,6 +127,7 @@ namespace GaussianSplatting.Runtime
         public Shader meshShadowCasterShader;
 
         public ComputeShader shadowUtilitiesOverride;
+        public ComputeShader quantileShadowOverride;
 
         private Shader ResolveShadowCasterShader() => shadowCasterShader ? shadowCasterShader : GaussianSplatRenderingOptions.instance.shaderShadowCasterSplat;
         private Shader ResolveDeferredShadowShader() => deferredShadowShader ? deferredShadowShader : GaussianSplatRenderingOptions.instance.shaderDeferredShadow;
@@ -146,11 +148,12 @@ namespace GaussianSplatting.Runtime
         private Material m_MeshShadowCasterMaterial;
         private readonly List<Renderer> m_MeshCasterScratch = new();
         private readonly List<Material> m_MeshMaterialScratch = new();
-        private readonly Dictionary<int, (Mesh Mesh, Transform[] Bones)> m_SkinnedBones = new();
+        private readonly List<SkinnedMeshRenderer> m_DeadSkinnedCasters = new();
+        private readonly Dictionary<SkinnedMeshRenderer, (Mesh Mesh, Transform[] Bones)> m_SkinnedBones = new();
         private int m_MeshCasterHash, m_PreviousMeshCasterHash, m_BakeVersion;
         private bool m_HasUntrackedDynamicMeshCasters;
         private MaterialPropertyBlock m_CasterMpbScratch;
-        private bool m_ShadowCubemapValid;
+        private bool m_ShadowMapValid;
         private Material m_DeferredShadowMaterial;
         private Material m_ShadowCasterMaterial;
         readonly List<GaussianSplatRenderer> m_SplatRenderersScratch = new();
@@ -187,7 +190,10 @@ namespace GaussianSplatting.Runtime
                 if (gs.splatCount > 65535L * System.Math.Min(sharedGroupSize, viewGroupSize))
                     error = $"Cannot render shadows for '{gs.name}': splat count exceeds the compute dispatch limit.";
             }
-            if (total > int.MaxValue || total * kLightViewDataStride > SystemInfo.maxGraphicsBufferSize)
+            bool quantile = EffectiveShadowBackendMode == ShadowBackendMode.QuantileTransmittance;
+            if (quantile && total > 65535L * kQtsmGroupSize)
+                error = "QTSM projected splat count exceeds the compute dispatch limit.";
+            if (total > int.MaxValue || total * (quantile ? kQtsmProjectedSplatStride : kLightViewDataStride) > SystemInfo.maxGraphicsBufferSize)
                 error = $"Cannot render shadows for {total:N0} splats: the light view buffer exceeds the device limit.";
             if (error != null && error != m_BufferError)
                 Debug.LogError(error, this);
@@ -205,6 +211,7 @@ namespace GaussianSplatting.Runtime
         // 이전 상태 저장 변수들
         private Vector3 m_PreviousLightPosition;
         private int m_PreviousResolution;
+        private ShadowBackendMode m_PreviousBackend;
         private float m_PreviousNear;
         private float m_PreviousFar;
         private float m_PreviousAlpha;
@@ -247,7 +254,6 @@ namespace GaussianSplatting.Runtime
         private static readonly int s_ShadowFloaterParamsID = Shader.PropertyToID("_ShadowFloaterParams");
         private static readonly int s_ShadowMinOpacityID = Shader.PropertyToID("_ShadowMinOpacity");
         private static readonly int s_ShadowCasterParamsID = Shader.PropertyToID("_ShadowCasterParams");
-        private static readonly int s_ShadowBackendModeID = Shader.PropertyToID("_ShadowBackendMode");
         private static readonly int s_GSDepthFilterParamsID = Shader.PropertyToID("_GSDepthFilterParams");
         private static readonly int s_ShadowReceiverParamsID = Shader.PropertyToID("_ShadowReceiverParams");
         private static readonly int s_ShadowTintColorID = Shader.PropertyToID("_ShadowTintColor");
@@ -307,8 +313,22 @@ namespace GaussianSplatting.Runtime
             return true;
         }
 
+        void MigrateShadowSettings()
+        {
+            if (m_ShadowSettingsVersion >= 2) return;
+            shadowBackendMode = ShadowBackendMode.QuantileTransmittance;
+            if (Mathf.Approximately(receiverDepthAlphaCutoff, 0.18f) && Mathf.Approximately(receiverDepthAlphaPower, 1.5f))
+            {
+                receiverDepthAlphaCutoff = 0f;
+                receiverDepthAlphaPower = 1f;
+            }
+            if (Mathf.Approximately(denoiserNormalPower, 16f)) denoiserNormalPower = 6f;
+            m_ShadowSettingsVersion = 2;
+        }
+
         void OnEnable()
         {
+            MigrateShadowSettings();
             if (!pointLight && !pointLightTransform && TryGetComponent<Light>(out var light) && light.type == LightType.Point)
                 pointLight = light;
             MarkShadowsDirty();
@@ -330,6 +350,7 @@ namespace GaussianSplatting.Runtime
 
         void OnValidate()
         {
+            MigrateShadowSettings();
             if (shadowCubemapResolution < 16) shadowCubemapResolution = 16;
             lightNearPlane = Mathf.Max(0.01f, lightNearPlane);
             if (lightFarPlane <= lightNearPlane) lightFarPlane = lightNearPlane + 0.1f;
@@ -374,11 +395,11 @@ namespace GaussianSplatting.Runtime
         {
             if (!HasValidLightSource || !HasValidSplatSources || !HasValidShadowCasterSetup || !CanAllocateShadowBuffers())
             {
-                m_ShadowCubemapValid = false;
+                m_ShadowMapValid = false;
                 return false;
             }
             m_LightDirty |= HasLightViewChanged();
-            return m_LightDirty || !HasValidShadowCubemap || forceCubemapRenderForDebug ||
+            return m_LightDirty || !HasValidShadowMap || forceCubemapRenderForDebug ||
                 (enableMeshShadowCasting && m_HasUntrackedDynamicMeshCasters);
         }
 
@@ -428,33 +449,342 @@ namespace GaussianSplatting.Runtime
         public void RenderShadowFacesURP(CommandBuffer cmd, RenderTexture shadowCubemap) =>
             RenderShadowFaces(cmd, shadowCubemap, drawMeshCasters: false);
 
-        internal void RenderShadowFaces(CommandBuffer cmd, RenderTexture shadowCubemap, bool drawMeshCasters = true, bool restoreInvertCulling = false)
+        internal bool EnsureAndBakeShadowMap(CommandBuffer cmd, bool drawMeshCasters, bool restoreInvertCulling,
+            System.Action beforeBake = null, System.Action afterBake = null)
         {
-            bool wasValid = HasValidShadowCubemap;
-            m_ShadowCubemapValid = false;
+            if (!IsRenderNeeded())
+            {
+                TickStaticBufferRelease();
+                return HasValidShadowMap;
+            }
+
+            bool quantile = EffectiveShadowBackendMode == ShadowBackendMode.QuantileTransmittance;
+            if (quantile && m_ShadowCubemapRT)
+            {
+                CleanupShadowCubemap();
+                CleanupTransientBuffers();
+            }
+            if (!quantile) ReleaseQtsmResources();
+            var cubemap = quantile ? null : GetOrCreateShadowCubemap();
+            if (!quantile && !cubemap) return false;
+            beforeBake?.Invoke();
+            try
+            {
+                RenderShadowFaces(cmd, cubemap, drawMeshCasters, restoreInvertCulling, quantile);
+            }
+            finally
+            {
+                afterBake?.Invoke();
+            }
+            return HasValidShadowMap;
+        }
+
+        private void RenderShadowFaces(CommandBuffer cmd, RenderTexture shadowCubemap, bool drawMeshCasters,
+            bool restoreInvertCulling = false, bool quantile = false)
+        {
+            bool wasValid = HasValidShadowMap;
+            m_ShadowMapValid = false;
             if (!HasValidLightSource || !HasValidSplatSources || !HasValidShadowCasterSetup || !CanAllocateShadowBuffers()) return;
-            if (shadowCubemap == null)
-            {
-                Debug.LogError("RenderShadowFacesURP: 큐브맵 RenderTexture가 준비되지 않았습니다.", this);
-                return;
-            }
-
             m_SharedDataDirty |= HasSharedDataChanged();
-            EnsureGpuResourcesForCompute();
-            if (m_LightViewDataBuffer == null || !m_LightViewDataBuffer.IsValid() ||
-                m_SharedLightDataBuffer == null || !m_SharedLightDataBuffer.IsValid() ||
-                m_LightIndirectArgsBuffer == null || !m_LightIndirectArgsBuffer.IsValid())
+            EnsureGpuResourcesForCompute(quantile);
+            if (m_SharedLightDataBuffer == null || !m_SharedLightDataBuffer.IsValid() ||
+                (!quantile && (m_LightViewDataBuffer == null || !m_LightViewDataBuffer.IsValid() ||
+                    m_LightIndirectArgsBuffer == null || !m_LightIndirectArgsBuffer.IsValid())))
             {
-                Debug.LogError("RenderShadowFacesURP: GPU 버퍼가 준비되지 않았습니다.", this);
+                Debug.LogError("Could not allocate shadow compute buffers.", this);
                 return;
             }
-            EnsureShadowCasterMaterial(); // 머티리얼 확인
-            if (m_ShadowCasterMaterial == null)
-                return;
+            if (m_SharedDataDirty) DispatchSharedDataKernel(cmd);
 
-            if (m_SharedDataDirty)
-                DispatchSharedDataKernel(cmd);
+            float far = GetEffectiveFarPlane();
+            bool castMeshes = drawMeshCasters && enableMeshShadowCasting;
+            if (castMeshes)
+                CollectLightMeshCasters(EffectiveLightTransform.position, far, out m_MeshCasterHash);
+            // An untracked caster can require a refresh even when all tracked inputs are unchanged.
+            bool updateBakeVersion = !castMeshes || !m_HasUntrackedDynamicMeshCasters || !wasValid ||
+                m_LightDirty || m_SharedDataDirty || forceCubemapRenderForDebug || m_MeshCasterHash != m_PreviousMeshCasterHash;
+            bool hasMeshCasters = castMeshes && m_MeshCasterScratch.Count > 0;
+            if (quantile)
+            {
+                if (!BakeQuantileFaces(cmd, hasMeshCasters)) return;
+            }
+            else if (!shadowCubemap || !BakeStochasticFaces(cmd, shadowCubemap, hasMeshCasters)) return;
 
+            if (quantile ? m_QtsmHasMeshDepth : hasMeshCasters) DrawMeshFaces(cmd, shadowCubemap, quantile, restoreInvertCulling);
+            m_SharedDataDirty = false;
+            m_LightDirty = false;
+            m_ShadowMapValid = quantile || (shadowCubemap == m_ShadowCubemapRT && EffectiveShadowBackendMode == ShadowBackendMode.StochasticDepth);
+            if (updateBakeVersion)
+                m_BakeVersion++;
+            m_IdleFramesSinceBake = 0;
+            m_LastShadowFrame = Time.renderedFrameCount;
+            UpdatePreviousSettings(castMeshes);
+        }
+
+        const int kQtsmProjectedSplatStride = 56;
+        const int kQtsmTileSize = 8;
+        const int kQtsmMaxSplatsPerTile = 256;
+        const int kQtsmMaxWideSplats = 256;
+        const int kQtsmMaxFaceRefs = 2097152;
+        const int kQtsmGroupSize = 256;
+
+        RenderTexture m_QtsmCrossingsRT, m_QtsmMetaRT, m_QtsmMeshDepthRT, m_QtsmMeshDepthStencilRT;
+        bool m_QtsmHasMeshDepth, m_LoggedQtsmFallback;
+        GraphicsFormat m_QtsmFormat;
+        ComputeShader m_QtsmShader, m_CheckedQtsmShader;
+        bool m_CheckedQtsmSupport;
+        int m_QtsmClearFaceKernel, m_QtsmProjectAndCountKernel, m_QtsmPrefixSumBlocksKernel, m_QtsmPrefixSumBlockTotalsKernel;
+        int m_QtsmAddBlockOffsetsKernel, m_QtsmScatterTilesKernel, m_QtsmEvaluateFaceKernel;
+        GraphicsBuffer m_QtsmProjectedSplatsBuffer;
+        GraphicsBuffer m_QtsmTileCountsBuffer;
+        GraphicsBuffer m_QtsmTileOffsetsBuffer;
+        GraphicsBuffer m_QtsmTileCursorsBuffer;
+        GraphicsBuffer m_QtsmBlockSumsBuffer;
+        GraphicsBuffer m_QtsmTileSplatIdsBuffer;
+        GraphicsBuffer m_QtsmWideSplatIdsBuffer;
+        GraphicsBuffer m_QtsmCountersBuffer;
+
+        ShadowBackendMode EffectiveShadowBackendMode
+        {
+            get
+            {
+                if (shadowBackendMode != ShadowBackendMode.QuantileTransmittance) return ShadowBackendMode.StochasticDepth;
+                var cs = quantileShadowOverride ? quantileShadowOverride : GaussianSplatRenderingOptions.instance.csQuantileShadow;
+                if (!m_CheckedQtsmSupport || m_CheckedQtsmShader != cs)
+                {
+                    m_CheckedQtsmSupport = true;
+                    m_CheckedQtsmShader = cs;
+                    m_QtsmShader = null;
+                    var usage = GraphicsFormatUsage.LoadStore | GraphicsFormatUsage.Sample;
+                    m_QtsmFormat = GraphicsFormat.R16G16B16A16_SFloat;
+                    if (!SystemInfo.IsFormatSupported(m_QtsmFormat, usage)) m_QtsmFormat = GraphicsFormat.R32G32B32A32_SFloat;
+                    if (cs && SystemInfo.supportsComputeShaders && SystemInfo.supports2DArrayTextures &&
+                        SystemInfo.IsFormatSupported(m_QtsmFormat, usage) &&
+                        cs.HasKernel("CSQtsmClearFace") &&
+                        cs.HasKernel("CSQtsmProjectAndCount") &&
+                        cs.HasKernel("CSQtsmPrefixSumBlocks") &&
+                        cs.HasKernel("CSQtsmPrefixSumBlockTotals") &&
+                        cs.HasKernel("CSQtsmAddBlockOffsets") &&
+                        cs.HasKernel("CSQtsmScatterTiles") &&
+                        cs.HasKernel("CSQtsmEvaluateFace"))
+                    {
+                        m_QtsmClearFaceKernel = cs.FindKernel("CSQtsmClearFace");
+                        m_QtsmProjectAndCountKernel = cs.FindKernel("CSQtsmProjectAndCount");
+                        m_QtsmPrefixSumBlocksKernel = cs.FindKernel("CSQtsmPrefixSumBlocks");
+                        m_QtsmPrefixSumBlockTotalsKernel = cs.FindKernel("CSQtsmPrefixSumBlockTotals");
+                        m_QtsmAddBlockOffsetsKernel = cs.FindKernel("CSQtsmAddBlockOffsets");
+                        m_QtsmScatterTilesKernel = cs.FindKernel("CSQtsmScatterTiles");
+                        m_QtsmEvaluateFaceKernel = cs.FindKernel("CSQtsmEvaluateFace");
+                        m_QtsmShader = cs;
+                        m_LightDirty = true;
+                    }
+                }
+                if (m_QtsmShader) return ShadowBackendMode.QuantileTransmittance;
+                if (!m_LoggedQtsmFallback)
+                {
+                    Debug.LogWarning("QTSM compute kernels or texture formats unavailable. Using Stochastic Depth.", this);
+                    m_LoggedQtsmFallback = true;
+                }
+                return ShadowBackendMode.StochasticDepth;
+            }
+        }
+
+        int EffectiveResolution => EffectiveShadowBackendMode == ShadowBackendMode.StochasticDepth ? shadowCubemapResolution :
+            (Mathf.Clamp(shadowCubemapResolution, 64, m_QtsmFormat == GraphicsFormat.R32G32B32A32_SFloat ? 512 : 1024) + 7) / 8 * 8;
+
+        private static void ReleaseTexture(ref RenderTexture rt)
+        {
+            if (!rt) return;
+            rt.Release();
+            DestroyResource(rt);
+            rt = null;
+        }
+
+        static bool EnsureQtsmTexture(ref RenderTexture rt, string name, RenderTextureDescriptor desc)
+        {
+            if (rt && rt.IsCreated() && rt.width == desc.width && rt.graphicsFormat == desc.graphicsFormat) return true;
+            ReleaseTexture(ref rt);
+            rt = new RenderTexture(desc)
+            {
+                name = name, filterMode = FilterMode.Point, wrapMode = TextureWrapMode.Clamp, hideFlags = HideFlags.HideAndDontSave
+            };
+            return rt.Create();
+        }
+
+        private void ReleaseQtsmResources()
+        {
+            ReleaseTexture(ref m_QtsmCrossingsRT);
+            ReleaseTexture(ref m_QtsmMetaRT);
+            ReleaseTexture(ref m_QtsmMeshDepthRT);
+            ReleaseTexture(ref m_QtsmMeshDepthStencilRT);
+            m_QtsmHasMeshDepth = false;
+            ReleaseQtsmBuffers();
+        }
+
+        private void ReleaseQtsmBuffers()
+        {
+            m_QtsmProjectedSplatsBuffer?.Dispose();
+            m_QtsmProjectedSplatsBuffer = null;
+            m_QtsmTileCountsBuffer?.Dispose();
+            m_QtsmTileCountsBuffer = null;
+            m_QtsmTileOffsetsBuffer?.Dispose();
+            m_QtsmTileOffsetsBuffer = null;
+            m_QtsmTileCursorsBuffer?.Dispose();
+            m_QtsmTileCursorsBuffer = null;
+            m_QtsmBlockSumsBuffer?.Dispose();
+            m_QtsmBlockSumsBuffer = null;
+            m_QtsmTileSplatIdsBuffer?.Dispose();
+            m_QtsmTileSplatIdsBuffer = null;
+            m_QtsmWideSplatIdsBuffer?.Dispose();
+            m_QtsmWideSplatIdsBuffer = null;
+            m_QtsmCountersBuffer?.Dispose();
+            m_QtsmCountersBuffer = null;
+        }
+
+        static void EnsureQtsmBuffer(ref GraphicsBuffer buffer, int count, int stride = sizeof(uint))
+        {
+            if (buffer != null && buffer.IsValid() && buffer.count == count) return;
+            buffer?.Dispose();
+            buffer = new GraphicsBuffer(GraphicsBuffer.Target.Structured, count, stride);
+        }
+
+        private bool BakeQuantileFaces(CommandBuffer cmd, bool hasMeshCasters)
+        {
+            int res = EffectiveResolution;
+            var desc = new RenderTextureDescriptor(res, res, m_QtsmFormat, 0)
+            {
+                dimension = TextureDimension.Tex2DArray, volumeDepth = 6, enableRandomWrite = true, msaaSamples = 1
+            };
+            if (!EnsureQtsmTexture(ref m_QtsmCrossingsRT, "GS_QtsmCrossings", desc) ||
+                !EnsureQtsmTexture(ref m_QtsmMetaRT, "GS_QtsmMeta", desc)) return false;
+            m_QtsmHasMeshDepth = hasMeshCasters && ResolveMeshShadowCasterShader();
+            if (m_QtsmHasMeshDepth)
+            {
+                desc.enableRandomWrite = false;
+                desc.graphicsFormat = GraphicsFormat.R32_SFloat;
+                if (!EnsureQtsmTexture(ref m_QtsmMeshDepthRT, "GS_QtsmMeshDepth", desc)) return false;
+                desc.dimension = TextureDimension.Tex2D;
+                desc.volumeDepth = 1;
+                desc.graphicsFormat = GraphicsFormat.None;
+                desc.depthBufferBits = 24;
+                if (!EnsureQtsmTexture(ref m_QtsmMeshDepthStencilRT, "GS_QtsmMeshDepthStencil", desc)) return false;
+            }
+            else
+            {
+                ReleaseTexture(ref m_QtsmMeshDepthRT);
+                ReleaseTexture(ref m_QtsmMeshDepthStencilRT);
+            }
+
+            int tiles = res / kQtsmTileSize;
+            int numTiles = tiles * tiles;
+            int blocks = (numTiles + kQtsmGroupSize - 1) / kQtsmGroupSize;
+            EnsureQtsmBuffer(ref m_QtsmProjectedSplatsBuffer, m_TotalSplats, kQtsmProjectedSplatStride);
+            EnsureQtsmBuffer(ref m_QtsmTileCountsBuffer, numTiles);
+            EnsureQtsmBuffer(ref m_QtsmTileOffsetsBuffer, numTiles);
+            EnsureQtsmBuffer(ref m_QtsmTileCursorsBuffer, numTiles);
+            EnsureQtsmBuffer(ref m_QtsmBlockSumsBuffer, 256);
+            EnsureQtsmBuffer(ref m_QtsmTileSplatIdsBuffer, kQtsmMaxFaceRefs);
+            EnsureQtsmBuffer(ref m_QtsmWideSplatIdsBuffer, kQtsmMaxWideSplats);
+            EnsureQtsmBuffer(ref m_QtsmCountersBuffer, 4);
+            var cs = m_QtsmShader;
+            cmd.SetComputeIntParam(cs, "_QtsmMaxProjectedSplats", m_TotalSplats);
+            cmd.SetComputeIntParam(cs, "_QtsmTilesX", tiles);
+            cmd.SetComputeIntParam(cs, "_QtsmTilesY", tiles);
+            cmd.SetComputeIntParam(cs, "_QtsmNumTiles", numTiles);
+            cmd.SetComputeIntParam(cs, "_QtsmNumBlocks", blocks);
+            cmd.SetComputeIntParam(cs, "_QtsmMaxSplatsPerTile", kQtsmMaxSplatsPerTile);
+            cmd.SetComputeIntParam(cs, "_QtsmMaxFaceRefs", kQtsmMaxFaceRefs);
+            cmd.SetComputeIntParam(cs, "_QtsmMaxWideSplats", kQtsmMaxWideSplats);
+
+            float near = GetEffectiveNearPlane(), far = GetEffectiveFarPlane();
+            var projection = Matrix4x4.Perspective(90f, 1f, near, far);
+            cmd.SetComputeMatrixParam(cs, s_LightProjMatrixID, projection);
+            cmd.SetComputeVectorParam(cs, s_LightScreenParamsID_Shadow, new Vector4(res, res, 1f / res, 1f / res));
+            cmd.SetComputeFloatParam(cs, s_LightNearPlaneID_Main, near);
+            cmd.SetComputeFloatParam(cs, s_LightFarPlaneID_Main, far);
+            cmd.SetGlobalFloat(s_LightNearPlaneID_Main, near);
+            cmd.SetGlobalFloat(s_LightFarPlaneID_Main, far);
+            cmd.SetComputeFloatParam(cs, s_ShadowAlphaCutoffID, shadowAlphaCutoff);
+            cmd.SetComputeFloatParam(cs, s_ShadowMinOpacityID, shadowMinOpacity);
+            cmd.SetComputeVectorParam(cs, s_ShadowCasterParamsID, CasterParams);
+            cmd.SetComputeBufferParam(cs, m_QtsmProjectAndCountKernel, s_SharedLightDataInputID, m_SharedLightDataBuffer);
+            cmd.SetComputeBufferParam(cs, m_QtsmClearFaceKernel, "_QtsmTileCounts", m_QtsmTileCountsBuffer);
+            cmd.SetComputeBufferParam(cs, m_QtsmClearFaceKernel, "_QtsmTileCursors", m_QtsmTileCursorsBuffer);
+            cmd.SetComputeBufferParam(cs, m_QtsmClearFaceKernel, "_QtsmCounters", m_QtsmCountersBuffer);
+            cmd.SetComputeBufferParam(cs, m_QtsmProjectAndCountKernel, "_QtsmProjectedSplats", m_QtsmProjectedSplatsBuffer);
+            cmd.SetComputeBufferParam(cs, m_QtsmProjectAndCountKernel, "_QtsmTileCounts", m_QtsmTileCountsBuffer);
+            cmd.SetComputeBufferParam(cs, m_QtsmProjectAndCountKernel, "_QtsmWideSplatIds", m_QtsmWideSplatIdsBuffer);
+            cmd.SetComputeBufferParam(cs, m_QtsmProjectAndCountKernel, "_QtsmCounters", m_QtsmCountersBuffer);
+            cmd.SetComputeBufferParam(cs, m_QtsmPrefixSumBlocksKernel, "_QtsmTileCounts", m_QtsmTileCountsBuffer);
+            cmd.SetComputeBufferParam(cs, m_QtsmPrefixSumBlocksKernel, "_QtsmTileOffsets", m_QtsmTileOffsetsBuffer);
+            cmd.SetComputeBufferParam(cs, m_QtsmPrefixSumBlocksKernel, "_QtsmBlockSums", m_QtsmBlockSumsBuffer);
+            cmd.SetComputeBufferParam(cs, m_QtsmPrefixSumBlockTotalsKernel, "_QtsmBlockSums", m_QtsmBlockSumsBuffer);
+            cmd.SetComputeBufferParam(cs, m_QtsmPrefixSumBlockTotalsKernel, "_QtsmCounters", m_QtsmCountersBuffer);
+            cmd.SetComputeBufferParam(cs, m_QtsmAddBlockOffsetsKernel, "_QtsmTileCounts", m_QtsmTileCountsBuffer);
+            cmd.SetComputeBufferParam(cs, m_QtsmAddBlockOffsetsKernel, "_QtsmTileOffsets", m_QtsmTileOffsetsBuffer);
+            cmd.SetComputeBufferParam(cs, m_QtsmAddBlockOffsetsKernel, "_QtsmBlockSums", m_QtsmBlockSumsBuffer);
+            cmd.SetComputeBufferParam(cs, m_QtsmAddBlockOffsetsKernel, "_QtsmCounters", m_QtsmCountersBuffer);
+            cmd.SetComputeBufferParam(cs, m_QtsmScatterTilesKernel, "_QtsmProjectedSplats", m_QtsmProjectedSplatsBuffer);
+            cmd.SetComputeBufferParam(cs, m_QtsmScatterTilesKernel, "_QtsmTileOffsets", m_QtsmTileOffsetsBuffer);
+            cmd.SetComputeBufferParam(cs, m_QtsmScatterTilesKernel, "_QtsmTileCursors", m_QtsmTileCursorsBuffer);
+            cmd.SetComputeBufferParam(cs, m_QtsmScatterTilesKernel, "_QtsmTileSplatIds", m_QtsmTileSplatIdsBuffer);
+            cmd.SetComputeBufferParam(cs, m_QtsmScatterTilesKernel, "_QtsmCounters", m_QtsmCountersBuffer);
+            cmd.SetComputeBufferParam(cs, m_QtsmEvaluateFaceKernel, "_QtsmProjectedSplats", m_QtsmProjectedSplatsBuffer);
+            cmd.SetComputeBufferParam(cs, m_QtsmEvaluateFaceKernel, "_QtsmTileCounts", m_QtsmTileCountsBuffer);
+            cmd.SetComputeBufferParam(cs, m_QtsmEvaluateFaceKernel, "_QtsmTileOffsets", m_QtsmTileOffsetsBuffer);
+            cmd.SetComputeBufferParam(cs, m_QtsmEvaluateFaceKernel, "_QtsmTileSplatIds", m_QtsmTileSplatIdsBuffer);
+            cmd.SetComputeBufferParam(cs, m_QtsmEvaluateFaceKernel, "_QtsmWideSplatIds", m_QtsmWideSplatIdsBuffer);
+            cmd.SetComputeBufferParam(cs, m_QtsmEvaluateFaceKernel, "_QtsmCounters", m_QtsmCountersBuffer);
+            cmd.SetComputeTextureParam(cs, m_QtsmEvaluateFaceKernel, "_QtsmCrossingsOut", m_QtsmCrossingsRT);
+            cmd.SetComputeTextureParam(cs, m_QtsmEvaluateFaceKernel, "_QtsmMetaOut", m_QtsmMetaRT);
+            for (int face = 0; face < 6; face++)
+            {
+                cmd.SetComputeIntParam(cs, "_QtsmFaceIndex", face);
+                cmd.DispatchCompute(cs, m_QtsmClearFaceKernel, blocks, 1, 1);
+                var view = GetLightViewMatrix((CubemapFace)face);
+                int offset = 0;
+                foreach (var gs in m_SplatRenderersScratch)
+                {
+                    var o2w = gs.transform.localToWorldMatrix;
+                    var mv = view * o2w;
+                    float scale = Mathf.Max(o2w.GetColumn(0).magnitude, Mathf.Max(o2w.GetColumn(1).magnitude, o2w.GetColumn(2).magnitude));
+                    cmd.SetComputeFloatParam(cs, s_LightObjectMaxScaleID, scale);
+                    cmd.SetComputeIntParam(cs, GaussianSplatRenderer.Props.SplatCount, gs.splatCount);
+                    cmd.SetComputeIntParam(cs, GaussianSplatRenderer.Props.SplatOffset, offset);
+                    cmd.SetComputeMatrixParam(cs, s_LightMVPMatrixID, projection * mv);
+                    cmd.SetComputeMatrixParam(cs, s_LightModelViewMatrixID, mv);
+                    cmd.DispatchCompute(cs, m_QtsmProjectAndCountKernel, (gs.splatCount - 1) / kQtsmGroupSize + 1, 1, 1);
+                    offset += gs.splatCount;
+                }
+                cmd.DispatchCompute(cs, m_QtsmPrefixSumBlocksKernel, blocks, 1, 1);
+                cmd.DispatchCompute(cs, m_QtsmPrefixSumBlockTotalsKernel, 1, 1, 1);
+                cmd.DispatchCompute(cs, m_QtsmAddBlockOffsetsKernel, blocks, 1, 1);
+                cmd.DispatchCompute(cs, m_QtsmScatterTilesKernel, (m_TotalSplats - 1) / kQtsmGroupSize + 1, 1, 1);
+                cmd.DispatchCompute(cs, m_QtsmEvaluateFaceKernel, tiles, tiles, 1);
+            }
+            return true;
+        }
+
+        internal void BindShadowMaps(CommandBuffer cmd)
+        {
+            var system = GaussianSplatRenderSystem.instance;
+            bool quantile = EffectiveShadowBackendMode == ShadowBackendMode.QuantileTransmittance;
+            var array = system.GetDummyShadowTex2DArray();
+            var cube = system.GetDummyShadowCubemap();
+            cmd.SetGlobalTexture(GaussianSplatRenderer.Props.ShadowCubemap, quantile ? (Texture)cube : m_ShadowCubemapRT);
+            cmd.SetGlobalTexture(GaussianSplatRenderer.Props.SplatOnlyShadowCubemap, quantile ? cube : GetSplatOnlyShadowCubemap(m_ShadowCubemapRT));
+            cmd.SetGlobalTexture(GaussianSplatRenderer.Props.QtsmCrossingsArray, quantile ? (Texture)m_QtsmCrossingsRT : array);
+            cmd.SetGlobalTexture(GaussianSplatRenderer.Props.QtsmMetaArray, quantile ? (Texture)m_QtsmMetaRT : array);
+            bool meshDepth = quantile && m_QtsmHasMeshDepth;
+            cmd.SetGlobalTexture(GaussianSplatRenderer.Props.QtsmMeshDepthArray, meshDepth ? (Texture)m_QtsmMeshDepthRT : array);
+            cmd.SetGlobalInteger(GaussianSplatRenderer.Props.QtsmHasMeshDepth, meshDepth ? 1 : 0);
+            system.SetActiveShadowCubemap(quantile ? null : m_ShadowCubemapRT);
+        }
+
+        private bool BakeStochasticFaces(CommandBuffer cmd, RenderTexture shadowCubemap, bool hasMeshCasters)
+        {
+            EnsureShadowCasterMaterial();
+            if (!m_ShadowCasterMaterial) return false;
             float near = GetEffectiveNearPlane();
             float far = GetEffectiveFarPlane();
             Matrix4x4 lightProjectionMatrix = GetLightProjectionMatrix();
@@ -482,13 +812,6 @@ namespace GaussianSplatting.Runtime
             m_ShadowMpb.SetFloat(s_LightFarPlaneID_Main, far);
             m_ShadowMpb.SetFloat(s_ShadowAlphaCutoffID, shadowAlphaCutoff);
 
-            bool castMeshes = drawMeshCasters && enableMeshShadowCasting;
-            if (castMeshes)
-                CollectLightMeshCasters(EffectiveLightTransform.position, far, out m_MeshCasterHash);
-            // An untracked caster can require a refresh even when all tracked inputs are unchanged.
-            bool updateBakeVersion = !castMeshes || !m_HasUntrackedDynamicMeshCasters || !wasValid ||
-                m_LightDirty || m_SharedDataDirty || forceCubemapRenderForDebug || m_MeshCasterHash != m_PreviousMeshCasterHash;
-            bool hasMeshCasters = castMeshes && m_MeshCasterScratch.Count > 0;
             bool canCopyWholeCubemap = (SystemInfo.copyTextureSupport & CopyTextureSupport.Basic) != 0;
             if (hasMeshCasters)
             {
@@ -502,7 +825,7 @@ namespace GaussianSplatting.Runtime
                         name = "GS_SplatOnlyShadowCubemap", hideFlags = HideFlags.HideAndDontSave
                     };
                     if (!m_SplatOnlyShadowCubemapRT.Create())
-                        return;
+                        return false;
                 }
             }
             else
@@ -550,7 +873,15 @@ namespace GaussianSplatting.Runtime
             if (hasMeshCasters && canCopyWholeCubemap)
                 cmd.CopyTexture(shadowCubemap, m_SplatOnlyShadowCubemapRT);
 
-            var meshShader = hasMeshCasters ? ResolveMeshShadowCasterShader() : null;
+            return true;
+        }
+
+        private void DrawMeshFaces(CommandBuffer cmd, RenderTexture shadowCubemap, bool quantile, bool restoreInvertCulling)
+        {
+            int res = quantile ? m_QtsmMeshDepthRT.width : shadowCubemap.width;
+            var faceViewport = new Rect(0, 0, res, res);
+            int passOffset = quantile ? 4 : 0;
+            var meshShader = ResolveMeshShadowCasterShader();
             if (meshShader && (!m_MeshShadowCasterMaterial || m_MeshShadowCasterMaterial.shader != meshShader))
             {
                 DestroyResource(m_MeshShadowCasterMaterial);
@@ -558,15 +889,21 @@ namespace GaussianSplatting.Runtime
             }
             if (meshShader)
             {
-                var rawLightProj = Matrix4x4.Perspective(90f, 1f, near, far);
+                var rawLightProj = Matrix4x4.Perspective(90f, 1f, GetEffectiveNearPlane(), GetEffectiveFarPlane());
                 // Cubemap face views have the opposite handedness of a regular camera view.
                 cmd.SetInvertCulling(true);
                 for (int i = 0; i < 6; ++i)
                 {
                     var face = (CubemapFace)i;
                     var view = GetLightViewMatrixForFace(face);
-                    cmd.SetRenderTarget(shadowCubemap, 0, face);
+                    if (quantile)
+                    {
+                        var colorSlice = new RenderTargetIdentifier(m_QtsmMeshDepthRT, 0, CubemapFace.Unknown, i);
+                        cmd.SetRenderTarget(colorSlice, new RenderTargetIdentifier(m_QtsmMeshDepthStencilRT));
+                    }
+                    else cmd.SetRenderTarget(shadowCubemap, 0, face);
                     cmd.SetViewport(faceViewport);
+                    if (quantile) cmd.ClearRenderTarget(true, true, Color.clear, 1f);
                     cmd.SetViewProjectionMatrices(view, rawLightProj);
                     foreach (var caster in m_MeshCasterScratch)
                     {
@@ -582,7 +919,7 @@ namespace GaussianSplatting.Runtime
                             bool twoSided = caster.shadowCastingMode == ShadowCastingMode.TwoSided || IsDoubleSided(material);
                             if (!IsAlphaClipped(material))
                             {
-                                cmd.DrawRenderer(caster, m_MeshShadowCasterMaterial, sub, twoSided ? 1 : 0);
+                                cmd.DrawRenderer(caster, m_MeshShadowCasterMaterial, sub, passOffset + (twoSided ? 1 : 0));
                                 continue;
                             }
 
@@ -590,25 +927,17 @@ namespace GaussianSplatting.Runtime
                             cmd.SetGlobalTexture(s_CutoutMapID, map ? map : Texture2D.whiteTexture);
                             cmd.SetGlobalVector(s_CutoutMapSTID, st);
                             cmd.SetGlobalVector(s_CutoutParamsID, cutoutParams);
-                            cmd.DrawRenderer(caster, m_MeshShadowCasterMaterial, sub, twoSided ? 3 : 2);
+                            cmd.DrawRenderer(caster, m_MeshShadowCasterMaterial, sub, passOffset + (twoSided ? 3 : 2));
                         }
                     }
                 }
                 cmd.SetInvertCulling(restoreInvertCulling);
             }
-            m_SharedDataDirty = false;
-            m_LightDirty = false;
-            m_ShadowCubemapValid = true;
-            if (updateBakeVersion)
-                m_BakeVersion++;
-            m_IdleFramesSinceBake = 0;
-            m_LastShadowFrame = Time.renderedFrameCount;
-            UpdatePreviousSettings(castMeshes);
         }
 
         internal void TickStaticBufferRelease()
         {
-            if (!releaseTransientBuffersWhenStatic || forceCubemapRenderForDebug || !HasValidShadowCubemap ||
+            if (!releaseTransientBuffersWhenStatic || forceCubemapRenderForDebug || !HasValidShadowMap ||
                 m_IdleFramesSinceBake >= kIdleFramesBeforeRelease || m_LastShadowFrame == Time.renderedFrameCount)
                 return;
 
@@ -633,7 +962,7 @@ namespace GaussianSplatting.Runtime
 
             float pcfRadius = shadowSoftnessQuality == ShadowSoftnessQuality.Hard ? 0.0f : Mathf.Max(0.0f, pcfFilterRadius);
             cmd.SetGlobalVector(s_ShadowPcfParamsID_Main, new Vector4(pcfRadius,
-                1.0f / Mathf.Max(16, shadowCubemapResolution), Mathf.Max(0.0f, shadowDistanceBiasScale), (float)shadowSoftnessQuality));
+                1.0f / EffectiveResolution, Mathf.Max(0.0f, shadowDistanceBiasScale), (float)shadowSoftnessQuality));
 
             Color directLight = Color.white * lightBrightness;
             if (pointLight != null && syncUnityLightSettings)
@@ -657,7 +986,9 @@ namespace GaussianSplatting.Runtime
             cmd.SetGlobalVector(s_PointLightAttenParamsID_Main, new Vector4(inverseRangeSquared, softeningSquared, shadowFarFadeStart, 0.0f));
 
             cmd.SetGlobalInteger(GaussianSplatRenderer.Props.ShadowEnabled, 1);
-            cmd.SetGlobalInteger(s_ShadowBackendModeID, 0); // Quantile transmittance is reserved for Phase 4.
+            cmd.SetGlobalInteger(GaussianSplatRenderer.Props.ShadowBackendMode, (int)EffectiveShadowBackendMode);
+            int res = EffectiveResolution;
+            cmd.SetGlobalVector(GaussianSplatRenderer.Props.QtsmParams, new Vector4(res, 1f / res, 0, 0));
             cmd.SetGlobalVector(s_GSDepthFilterParamsID, new Vector4(receiverDepthAlphaCutoff, receiverDepthAlphaPower, 0f, 0f));
             cmd.SetGlobalVector(s_ShadowReceiverParamsID, new Vector4(shadowNormalBias, shadowVarianceBias, enablePCSS ? 1f : 0f, lightRadius));
             Color tint = shadowTintColor.linear;
@@ -952,11 +1283,11 @@ namespace GaussianSplatting.Runtime
             cutoutParams = new Vector4(cutoff, baseAlpha, alphaRemapMin, alphaRemapMax);
         }
 
-        private int GetSkinnedPoseHash(SkinnedMeshRenderer skinned, Mesh mesh, int casterId)
+        private int GetSkinnedPoseHash(SkinnedMeshRenderer skinned, Mesh mesh)
         {
             // shortcut: same-mesh bone rebinds need MarkShadowsDirty until rebinds can be detected without allocations.
-            if (!m_SkinnedBones.TryGetValue(casterId, out var cached) || cached.Mesh != mesh)
-                m_SkinnedBones[casterId] = cached = (mesh, skinned.bones);
+            if (!m_SkinnedBones.TryGetValue(skinned, out var cached) || cached.Mesh != mesh)
+                m_SkinnedBones[skinned] = cached = (mesh, skinned.bones);
 
             var poseHash = new System.HashCode();
             var rootBone = skinned.rootBone;
@@ -977,6 +1308,10 @@ namespace GaussianSplatting.Runtime
 
         private void CollectLightMeshCasters(Vector3 lightPos, float far, out int stateHash)
         {
+            foreach (var pair in m_SkinnedBones)
+                if (!pair.Key || !pair.Value.Mesh) m_DeadSkinnedCasters.Add(pair.Key);
+            foreach (var caster in m_DeadSkinnedCasters) m_SkinnedBones.Remove(caster);
+            m_DeadSkinnedCasters.Clear();
             m_MeshCasterScratch.Clear();
             m_HasUntrackedDynamicMeshCasters = false;
             var lightBounds = new Bounds(lightPos, Vector3.one * (far * 2f));
@@ -1005,7 +1340,7 @@ namespace GaussianSplatting.Runtime
                     }
                 }
                 int casterId = caster.GetInstanceID();
-                int poseHash = caster is SkinnedMeshRenderer skinned ? GetSkinnedPoseHash(skinned, mesh, casterId) : 0;
+                int poseHash = caster is SkinnedMeshRenderer skinned ? GetSkinnedPoseHash(skinned, mesh) : 0;
                 // Unsorted scene queries can return static casters in a different order.
                 stateHash = unchecked(stateHash + System.HashCode.Combine(casterId, caster.transform.localToWorldMatrix,
                     caster.bounds, caster.shadowCastingMode, mesh.GetInstanceID(), mesh.subMeshCount, poseHash, materialHash.ToHashCode()));
@@ -1017,8 +1352,8 @@ namespace GaussianSplatting.Runtime
             if (enableMeshShadowCasting)
             {
                 CollectLightMeshCasters(EffectiveLightTransform.position, GetEffectiveFarPlane(), out m_MeshCasterHash);
-                bool hasSplatOnlyCopy = m_SplatOnlyShadowCubemapRT && m_SplatOnlyShadowCubemapRT.IsCreated();
-                bool needSplatOnlyCopy = m_MeshCasterScratch.Count > 0;
+                bool hasSplatOnlyCopy = EffectiveShadowBackendMode == ShadowBackendMode.QuantileTransmittance ? m_QtsmHasMeshDepth : m_SplatOnlyShadowCubemapRT && m_SplatOnlyShadowCubemapRT.IsCreated();
+                bool needSplatOnlyCopy = m_MeshCasterScratch.Count > 0 && (EffectiveShadowBackendMode == ShadowBackendMode.StochasticDepth || ResolveMeshShadowCasterShader());
                 var bakedShader = m_MeshShadowCasterMaterial ? m_MeshShadowCasterMaterial.shader : null;
                 if (m_PreviousMeshCasterHash != m_MeshCasterHash || needSplatOnlyCopy != hasSplatOnlyCopy ||
                     (m_MeshCasterScratch.Count > 0 && ResolveMeshShadowCasterShader() != bakedShader))
@@ -1031,17 +1366,19 @@ namespace GaussianSplatting.Runtime
             return !CasterParams.Equals(m_PreviousCasterParams) ||
                    enableMeshShadowCasting != m_PreviousMeshCasting || meshShadowCasterLayers.value != m_PreviousCasterLayers.value ||
                    m_PreviousLightPosition != EffectiveLightTransform.position ||
-                   m_PreviousResolution != shadowCubemapResolution ||
+                   m_PreviousBackend != EffectiveShadowBackendMode || m_PreviousResolution != EffectiveResolution ||
                    m_PreviousNear != GetEffectiveNearPlane() ||
                    m_PreviousFar != GetEffectiveFarPlane() ||
                    m_PreviousAlpha != shadowAlphaCutoff ||
-                   m_ShadowCasterMaterial == null || m_ShadowCasterMaterial.shader != ResolveShadowCasterShader();
+                   (EffectiveShadowBackendMode == ShadowBackendMode.StochasticDepth &&
+                    (m_ShadowCasterMaterial == null || m_ShadowCasterMaterial.shader != ResolveShadowCasterShader()));
         }
 
         private void UpdatePreviousSettings(bool castMeshes)
         {
             m_PreviousLightPosition = EffectiveLightTransform.position;
-            m_PreviousResolution = shadowCubemapResolution;
+            m_PreviousBackend = EffectiveShadowBackendMode;
+            m_PreviousResolution = EffectiveResolution;
             m_PreviousNear = GetEffectiveNearPlane();
             m_PreviousFar = GetEffectiveFarPlane();
             m_PreviousCasterParams = CasterParams;
@@ -1078,12 +1415,12 @@ namespace GaussianSplatting.Runtime
             }
         }
 
-        private void EnsureGpuResourcesForCompute()
+        private void EnsureGpuResourcesForCompute(bool quantile)
         {
             int splatCount = m_TotalSplats;
             if (splatCount == 0) return;
 
-            if (m_LightViewDataBuffer == null || !m_LightViewDataBuffer.IsValid() || m_LightViewDataBuffer.count != splatCount)
+            if (!quantile && (m_LightViewDataBuffer == null || !m_LightViewDataBuffer.IsValid() || m_LightViewDataBuffer.count != splatCount))
             {
                 CleanupLightViewBuffer();
                 m_LightViewDataBuffer = new GraphicsBuffer(GraphicsBuffer.Target.Structured, splatCount, kLightViewDataStride) { name = "LightViewDataBuffer_GSSR" };
@@ -1096,7 +1433,7 @@ namespace GaussianSplatting.Runtime
                 m_SharedDataDirty = true;
             }
 
-            if (m_LightIndirectArgsBuffer == null || !m_LightIndirectArgsBuffer.IsValid())
+            if (!quantile && (m_LightIndirectArgsBuffer == null || !m_LightIndirectArgsBuffer.IsValid()))
             {
                 m_LightIndirectArgsBuffer?.Dispose();
                 m_LightIndirectArgsBuffer = new GraphicsBuffer(GraphicsBuffer.Target.IndirectArguments | GraphicsBuffer.Target.Structured, 5, sizeof(uint))
@@ -1180,6 +1517,7 @@ namespace GaussianSplatting.Runtime
             m_MeshCasterScratch.Clear();
             m_MeshMaterialScratch.Clear();
             m_SkinnedBones.Clear();
+            ReleaseQtsmResources();
             CleanupShadowCubemap();
             CleanupTransientBuffers();
 
@@ -1191,27 +1529,13 @@ namespace GaussianSplatting.Runtime
             enableMeshShadowCasting && m_SplatOnlyShadowCubemapRT && m_SplatOnlyShadowCubemapRT.IsCreated()
                 ? m_SplatOnlyShadowCubemapRT : combinedCubemap;
 
-        private void ReleaseSplatOnlyCubemap()
-        {
-            if (!m_SplatOnlyShadowCubemapRT) return;
-            m_SplatOnlyShadowCubemapRT.Release();
-            DestroyResource(m_SplatOnlyShadowCubemapRT);
-            m_SplatOnlyShadowCubemapRT = null;
-        }
+        private void ReleaseSplatOnlyCubemap() => ReleaseTexture(ref m_SplatOnlyShadowCubemapRT);
 
         private void CleanupShadowCubemap()
         {
             ReleaseSplatOnlyCubemap();
-            if (m_ShadowCubemapRT != null)
-            {
-                if (m_ShadowCubemapRT.IsCreated())
-                {
-                    m_ShadowCubemapRT.Release();
-                }
-                DestroyResource(m_ShadowCubemapRT);
-                m_ShadowCubemapRT = null;
-            }
-            m_ShadowCubemapValid = false;
+            ReleaseTexture(ref m_ShadowCubemapRT);
+            m_ShadowMapValid = false;
         }
         internal RenderTexture GetOrCreateShadowCubemap()
         {
@@ -1238,14 +1562,19 @@ namespace GaussianSplatting.Runtime
                     CleanupShadowCubemap();
                     return null;
                 }
-                m_ShadowCubemapValid = false;
+                m_ShadowMapValid = false;
             }
             return m_ShadowCubemapRT;
         }
-        internal bool HasValidShadowCubemap => m_ShadowCubemapValid && m_ShadowCubemapRT != null && m_ShadowCubemapRT.IsCreated();
+        internal bool HasValidShadowMap => m_ShadowMapValid && m_PreviousBackend == EffectiveShadowBackendMode &&
+            (m_PreviousBackend == ShadowBackendMode.QuantileTransmittance
+                ? m_QtsmCrossingsRT && m_QtsmCrossingsRT.IsCreated() && m_QtsmMetaRT && m_QtsmMetaRT.IsCreated() &&
+                    (!m_QtsmHasMeshDepth || (m_QtsmMeshDepthRT && m_QtsmMeshDepthRT.IsCreated()))
+                : m_ShadowCubemapRT && m_ShadowCubemapRT.IsCreated());
 
         private void CleanupTransientBuffers()
         {
+            ReleaseQtsmBuffers();
             m_ShadowMpb?.Clear();
             CleanupLightViewBuffer();
             CleanupSharedLightBuffer();

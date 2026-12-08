@@ -50,7 +50,7 @@ namespace GaussianSplatting.Runtime
             class ShadowPassData
             {
                 internal GaussianSplatShadowRenderer ShadowRenderer;
-                internal bool NeedsRender, RestoreInvertCulling;
+                internal bool RestoreInvertCulling;
                 internal UniversalCameraData CameraData;
             }
 
@@ -90,7 +90,6 @@ namespace GaussianSplatting.Runtime
                     using var shadowBuilder = renderGraph.AddUnsafePass(ShadowProfilerTag, out ShadowPassData shadowPassData);
 
                     shadowPassData.ShadowRenderer = activeShadowRenderer;
-                    shadowPassData.NeedsRender = activeShadowRenderer.IsRenderNeeded();
                     shadowPassData.CameraData = cameraData;
                     shadowPassData.RestoreInvertCulling = cameraData.GetViewMatrix(0).determinant > 0f;
 
@@ -100,29 +99,20 @@ namespace GaussianSplatting.Runtime
                     {
                         var cmd = CommandBufferHelpers.GetNativeCommandBuffer(context.cmd);
                         using var _ = new ProfilingScope(cmd, s_ShadowProfilingSampler);
-                        var cubemap = data.ShadowRenderer.GetOrCreateShadowCubemap();
-                        if (cubemap != null && (data.NeedsRender || !data.ShadowRenderer.HasValidShadowCubemap))
+                        var shadow = data.ShadowRenderer;
+                        bool valid = shadow.EnsureAndBakeShadowMap(cmd, true, data.RestoreInvertCulling,
+                            () => data.CameraData.xr.StopSinglePass(cmd), () =>
+                            {
+                                if (shadow.enableMeshShadowCasting)
+                                    cmd.SetViewProjectionMatrices(data.CameraData.GetViewMatrix(0), data.CameraData.GetProjectionMatrix(0));
+                                data.CameraData.xr.StartSinglePass(cmd);
+                            });
+                        if (valid)
                         {
-                            data.CameraData.xr.StopSinglePass(cmd);
-                            data.ShadowRenderer.RenderShadowFaces(cmd, cubemap, drawMeshCasters: true,
-                                restoreInvertCulling: data.RestoreInvertCulling);
-                            if (data.ShadowRenderer.enableMeshShadowCasting)
-                                cmd.SetViewProjectionMatrices(data.CameraData.GetViewMatrix(0), data.CameraData.GetProjectionMatrix(0));
-                            data.CameraData.xr.StartSinglePass(cmd);
+                            shadow.BindShadowMaps(cmd);
+                            shadow.SetGlobalShadowParameters(cmd);
                         }
-                        else if (cubemap != null && data.ShadowRenderer.HasValidShadowCubemap)
-                        {
-                            data.ShadowRenderer.TickStaticBufferRelease();
-                        }
-                        if (cubemap == null || !data.ShadowRenderer.HasValidShadowCubemap)
-                        {
-                            GaussianSplatRenderSystem.instance.SetActiveShadowCubemap(null);
-                            return;
-                        }
-                        cmd.SetGlobalTexture(GaussianSplatRenderer.Props.ShadowCubemap, cubemap);
-                        cmd.SetGlobalTexture(GaussianSplatRenderer.Props.SplatOnlyShadowCubemap, data.ShadowRenderer.GetSplatOnlyShadowCubemap(cubemap));
-                        data.ShadowRenderer.SetGlobalShadowParameters(cmd, false);
-                        GaussianSplatRenderSystem.instance.SetActiveShadowCubemap(cubemap);
+                        else GaussianSplatRenderSystem.instance.SetShadowDisabledGlobals(cmd);
                     });
                 }
 
@@ -252,10 +242,9 @@ namespace GaussianSplatting.Runtime
                     using var _ = new ProfilingScope(cmd, s_profilingSampler);
                     var system = GaussianSplatRenderSystem.instance;
                     var camera = data.CameraData.camera;
-                    bool deferred = data.WantDeferred && data.ShadowRenderer.HasValidShadowCubemap;
+                    bool deferred = data.WantDeferred && data.ShadowRenderer.HasValidShadowMap;
                     if (!deferred)
                     {
-                        system.SetActiveShadowCubemap(null);
                         system.SetShadowDisabledGlobals(cmd);
                     }
                     var size = new Vector2Int(data.Width, data.Height);

@@ -65,6 +65,7 @@ namespace GaussianSplatting.Runtime
         readonly List<GaussianSplatShadowRenderer> m_ShadowRenderers = new();
         RenderTexture m_ActiveShadowCubemap;
         Cubemap m_DummyShadowCubemap;
+        Texture2DArray m_DummyShadowArray;
         CommandBuffer m_CommandBuffer;
         GraphicsBuffer m_QuadIndexBuffer;
         GraphicsBuffer m_GlobalUniforms;
@@ -176,9 +177,34 @@ namespace GaussianSplatting.Runtime
             cmd.SetGlobalInteger(GaussianSplatRenderer.Props.ShadowEnabled, 0);
             cmd.SetGlobalInteger(GaussianSplatRenderer.Props.UseGBufferDepth, 0);
             cmd.SetGlobalInteger(GaussianSplatRenderer.Props.SplatAlreadyLit, 0);
+            SetActiveShadowCubemap(null);
+            var array = GetDummyShadowTex2DArray();
+            cmd.SetGlobalTexture(GaussianSplatRenderer.Props.QtsmCrossingsArray, array);
+            cmd.SetGlobalTexture(GaussianSplatRenderer.Props.QtsmMetaArray, array);
+            cmd.SetGlobalTexture(GaussianSplatRenderer.Props.QtsmMeshDepthArray, array);
+            cmd.SetGlobalInteger(GaussianSplatRenderer.Props.QtsmHasMeshDepth, 0);
+            cmd.SetGlobalInteger(GaussianSplatRenderer.Props.ShadowBackendMode, 0);
+            cmd.SetGlobalVector(GaussianSplatRenderer.Props.QtsmParams, Vector4.one);
             var dummy = GetDummyShadowCubemap();
             cmd.SetGlobalTexture(GaussianSplatRenderer.Props.ShadowCubemap, dummy);
             cmd.SetGlobalTexture(GaussianSplatRenderer.Props.SplatOnlyShadowCubemap, dummy);
+        }
+
+        internal Texture2DArray GetDummyShadowTex2DArray()
+        {
+            if (!m_DummyShadowArray)
+            {
+                m_DummyShadowArray = new Texture2DArray(1, 1, 6, TextureFormat.RGBA32, false, true)
+                {
+                    name = "GS_DummyShadowArray", hideFlags = HideFlags.HideAndDontSave,
+                    filterMode = FilterMode.Point, wrapMode = TextureWrapMode.Clamp
+                };
+                var clear = new[] { Color.clear };
+                for (int face = 0; face < 6; face++)
+                    m_DummyShadowArray.SetPixels(clear, face);
+                m_DummyShadowArray.Apply(false, true);
+            }
+            return m_DummyShadowArray;
         }
 
         internal Cubemap GetDummyShadowCubemap()
@@ -200,6 +226,12 @@ namespace GaussianSplatting.Runtime
 
         void DestroyDummyShadowCubemap()
         {
+            if (m_DummyShadowArray)
+            {
+                if (Application.isPlaying) UnityEngine.Object.Destroy(m_DummyShadowArray);
+                else UnityEngine.Object.DestroyImmediate(m_DummyShadowArray);
+                m_DummyShadowArray = null;
+            }
             if (m_DummyShadowCubemap == null)
                 return;
             if (Application.isPlaying)
@@ -651,6 +683,12 @@ namespace GaussianSplatting.Runtime
 
         internal static class Props
         {
+            public static readonly int ShadowBackendMode = Shader.PropertyToID("_ShadowBackendMode");
+            public static readonly int QtsmCrossingsArray = Shader.PropertyToID("_QtsmCrossingsArray");
+            public static readonly int QtsmMetaArray = Shader.PropertyToID("_QtsmMetaArray");
+            public static readonly int QtsmMeshDepthArray = Shader.PropertyToID("_QtsmMeshDepthArray");
+            public static readonly int QtsmHasMeshDepth = Shader.PropertyToID("_QtsmHasMeshDepth");
+            public static readonly int QtsmParams = Shader.PropertyToID("_QtsmParams");
             public static readonly int ShadowCubemap = Shader.PropertyToID("_ShadowCubemap");
             public static readonly int SplatOnlyShadowCubemap = Shader.PropertyToID("_SplatOnlyShadowCubemap");
             public static readonly int ShadowEnabled = Shader.PropertyToID("_ShadowEnabled");

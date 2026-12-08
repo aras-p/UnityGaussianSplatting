@@ -75,6 +75,7 @@ namespace GaussianSplatting.Runtime
         internal ComputeShader csUtilities { get; private set; }
 
         internal ComputeShader csShadowUtilities { get; private set; }
+        internal ComputeShader csQuantileShadow { get; private set; }
         internal Shader shaderShadowCasterSplat { get; private set; }
         internal Shader shaderShadowCasterMesh { get; private set; }
         internal Shader shaderDeferredShadow { get; private set; }
@@ -101,6 +102,7 @@ namespace GaussianSplatting.Runtime
             csUtilities = Resources.Load<ComputeShader>("GaussianSplatUtilities");
 
             csShadowUtilities = Resources.Load<ComputeShader>("GaussianShadowUtilities");
+            csQuantileShadow = Resources.Load<ComputeShader>("GaussianQuantileShadow");
             shaderShadowCasterSplat = Resources.Load<Shader>("ShadowCasterSplat");
             shaderShadowCasterMesh = Resources.Load<Shader>("ShadowCasterMesh");
             shaderDeferredShadow = Resources.Load<Shader>("GaussianDeferredShadow");

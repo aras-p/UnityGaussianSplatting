@@ -98,29 +98,18 @@ namespace GaussianSplatting.Runtime
             var filter = options.temporalFilter;
             var shadow = options.m_RenderMode == RenderMode.Splats ? system.GetActiveShadowRenderer() : null;
             xr.StopSinglePass(cmd);
-            var cubemap = shadow != null ? shadow.GetOrCreateShadowCubemap() : null;
-            if (cubemap != null)
-            {
-                if (shadow.IsRenderNeeded() || !shadow.HasValidShadowCubemap)
+            var cameraView = xr.enabled ? xr.GetViewMatrix(0) : cam.worldToCameraMatrix;
+            bool deferred = shadow && shadow.HasValidDeferredShadowSetup &&
+                shadow.EnsureAndBakeShadowMap(cmd, true, cameraView.determinant > 0f, afterBake: () =>
                 {
-                    var cameraView = xr.enabled ? xr.GetViewMatrix(0) : cam.worldToCameraMatrix;
-                    shadow.RenderShadowFaces(cmd, cubemap, drawMeshCasters: true, restoreInvertCulling: cameraView.determinant > 0f);
                     if (shadow.enableMeshShadowCasting)
                         cmd.SetViewProjectionMatrices(cam.worldToCameraMatrix, cam.projectionMatrix);
-                }
-                else
-                    shadow.TickStaticBufferRelease();
-
-                if (shadow.HasValidShadowCubemap)
-                {
-                    cmd.SetGlobalTexture(GaussianSplatRenderer.Props.ShadowCubemap, cubemap);
-                    cmd.SetGlobalTexture(GaussianSplatRenderer.Props.SplatOnlyShadowCubemap, shadow.GetSplatOnlyShadowCubemap(cubemap));
-                    shadow.SetGlobalShadowParameters(cmd, true);
-                }
-                else
-                    cubemap = null;
+                });
+            if (deferred)
+            {
+                shadow.BindShadowMaps(cmd);
+                shadow.SetGlobalShadowParameters(cmd, true);
             }
-            bool deferred = cubemap != null && shadow.HasValidDeferredShadowSetup;
             var depthTexture = ctx.cameraDepthBuffer.rt;
             TextureDimension depthDim = depthTexture ? depthTexture.dimension : TextureXR.dimension;
             var colorTexture = ctx.cameraColorBuffer.rt;
@@ -132,7 +121,6 @@ namespace GaussianSplatting.Runtime
                 Debug.LogWarning("[GaussianSplatHDRPPass] AfterPostProcess disables mesh shadow receiving. Use BeforeTransparent to receive shadows on meshes.");
                 s_LoggedAfterPostProcessWarning = true;
             }
-            system.SetActiveShadowCubemap(deferred ? cubemap : null);
             var splatSize = new Vector2Int(Mathf.Max(1, ctx.hdCamera.actualWidth), Mathf.Max(1, ctx.hdCamera.actualHeight));
             // HDRP publishes its unscaled camera viewport through the dynamic resolution handler.
             var targetSize = isAfterPostProcess
