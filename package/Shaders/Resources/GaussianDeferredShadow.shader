@@ -17,6 +17,9 @@ Texture2D _ShadowMaskRT;
 Texture2D _GSShadowSourceRT;
 Texture2D _GSCameraDepthTexture;
 Texture2DMS<float> _GSMsaaDepthTexture;
+Texture2DMSArray<float> _GSMsaaDepthArrayTexture;
+Texture2DArray<float> _GSDepthArrayTexture;
+int _GSDepthArraySlice;
 float4 _GSDepthRTScale;
 float4 _GSShadowMaskScale;
 float4 _GSCompositeViewport;
@@ -74,7 +77,7 @@ int2 MaskToFullPixel(int2 px)
 float2 ReadGaussianDepth(int2 px)
 {
     float4 moments = _GaussianDepthRT.Load(int3(px, 0));
-    if (moments.a < 1e-4)
+    if (moments.a < 1e-10)
         return 0.0;
     float eyeDepth = moments.r / moments.a;
     return float2(eyeDepth, max(0.0, moments.g / moments.a - eyeDepth * eyeDepth));
@@ -301,7 +304,56 @@ half4 DebugView(v2f i) : SV_Target
 
 float ResolveDepthMS(v2f i) : SV_Target
 {
-    return _GSMsaaDepthTexture.Load(int2(i.vertex.xy), 0);
+    int2 px = int2(i.vertex.xy);
+    uint w, h, numSamples;
+    _GSMsaaDepthTexture.GetDimensions(w, h, numSamples);
+#if UNITY_REVERSED_Z
+    float best = 0.0;
+#else
+    float best = 1.0;
+#endif
+    for (uint s = 0; s < numSamples; ++s)
+    {
+        float sampleDepth = _GSMsaaDepthTexture.Load(px, s);
+#if UNITY_REVERSED_Z
+        best = max(best, sampleDepth);
+#else
+        best = min(best, sampleDepth);
+#endif
+    }
+    return best;
+}
+
+float ResolveDepthMSArray(v2f i) : SV_Target
+{
+    int2 px = int2(i.vertex.xy);
+    uint w, h, elements, numSamples;
+    _GSMsaaDepthArrayTexture.GetDimensions(w, h, elements, numSamples);
+#if UNITY_REVERSED_Z
+    float best = 0.0;
+#else
+    float best = 1.0;
+#endif
+    for (uint s = 0; s < numSamples; ++s)
+    {
+        float sampleDepth = _GSMsaaDepthArrayTexture.Load(int3(px, _GSDepthArraySlice), s);
+#if UNITY_REVERSED_Z
+        best = max(best, sampleDepth);
+#else
+        best = min(best, sampleDepth);
+#endif
+    }
+    return best;
+}
+
+float CopyDepthArraySlice(v2f i) : SV_Target
+{
+    return _GSDepthArrayTexture.Load(int4(int2(i.vertex.xy), _GSDepthArraySlice, 0)).r;
+}
+
+float CopyDepth2D(v2f i) : SV_Target
+{
+    return _GSCameraDepthTexture.Load(int3(int2(i.vertex.xy), 0)).r;
 }
 ENDCG
 
@@ -384,6 +436,42 @@ ENDCG
             CGPROGRAM
             #pragma vertex vert
             #pragma fragment ResolveDepthMS
+            #pragma require compute
+            #pragma use_dxc
+            ENDCG
+        }
+
+        Pass
+        {
+            Name "ResolveDepthMSArray"
+            Blend Off
+            CGPROGRAM
+            #pragma vertex vert
+            #pragma fragment ResolveDepthMSArray
+            #pragma require compute
+            #pragma use_dxc
+            ENDCG
+        }
+
+        Pass
+        {
+            Name "CopyDepthArraySlice"
+            Blend Off
+            CGPROGRAM
+            #pragma vertex vert
+            #pragma fragment CopyDepthArraySlice
+            #pragma require compute
+            #pragma use_dxc
+            ENDCG
+        }
+
+        Pass
+        {
+            Name "CopyDepth2D"
+            Blend Off
+            CGPROGRAM
+            #pragma vertex vert
+            #pragma fragment CopyDepth2D
             #pragma require compute
             #pragma use_dxc
             ENDCG

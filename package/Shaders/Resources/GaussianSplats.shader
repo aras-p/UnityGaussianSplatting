@@ -161,7 +161,12 @@ FragOutput frag (v2f i)
     {
         i.col.rgb *= alpha;
 #if defined(GS_WRITE_DEPTH_GBUFFER)
-        float depthAlpha = alpha >= _GSDepthFilterParams.x ? pow(saturate(alpha), max(_GSDepthFilterParams.y, 0.25f)) : 0.0f;
+        float cutoff = saturate(_GSDepthFilterParams.x);
+        float power = max(_GSDepthFilterParams.y, 0.25f);
+        float mainW = cutoff > 1e-4f
+            ? pow(saturate((alpha - cutoff) / max(1.0f - cutoff, 1e-4f)), power)
+            : pow(saturate(alpha), power);
+        float depthAlpha = max(mainW, 1e-4f * alpha * alpha);
         res.depthMoments = float4(i.eyeDepth * depthAlpha, i.eyeDepth * i.eyeDepth * depthAlpha, i.vertex.z * depthAlpha, depthAlpha);
 #endif
     }

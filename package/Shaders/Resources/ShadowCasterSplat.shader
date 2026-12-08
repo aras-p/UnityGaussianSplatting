@@ -41,9 +41,9 @@ struct v2f_shadow_caster
     nointerpolation uint origSplatIdx : TEXCOORD4;
 };
 
-float GetShadowCasterCutoff()
+float GetShadowFragmentCutoff()
 {
-    return max(_ShadowCasterParams.x > 0.0f ? _ShadowCasterParams.x : _ShadowAlphaCutoff, 1.0f / 255.0f);
+    return max(_ShadowAlphaCutoff, 1.0f / 255.0f);
 }
 
 uint ShadowCasterHash(uint seed)
@@ -58,8 +58,9 @@ v2f_shadow_caster vert_shadow_caster(uint vtxID : SV_VertexID, uint instID : SV_
     v2f_shadow_caster o = (v2f_shadow_caster)0;
     LightViewData lightView = _LightSplatViewDataOutput[instID];
     float4 centerClipPos = lightView.centerClipPos;
-    float cutoff = GetShadowCasterCutoff();
-    bool culled = centerClipPos.w <= 0 || lightView.opacity < cutoff;
+    float fragCutoff = GetShadowFragmentCutoff();
+    float peakCutoff = max(max(_ShadowCasterParams.x, fragCutoff), 1.0f / 255.0f);
+    bool culled = centerClipPos.w <= 0 || lightView.opacity < peakCutoff;
     if (culled)
     {
         o.vertex = asfloat(0x7fc00000);
@@ -70,7 +71,7 @@ v2f_shadow_caster vert_shadow_caster(uint vtxID : SV_VertexID, uint instID : SV_
         o.raySigma = lightView.raySigma;
         o.origSplatIdx = lightView.origSplatIdx;
 
-        float quadRadius = sqrt(CalcShadowCutoffRadiusSq(lightView.opacity, cutoff)) + 0.01f;
+        float quadRadius = sqrt(CalcShadowCutoffRadiusSq(lightView.opacity, fragCutoff)) + 0.01f;
         float2 quadPos = (float2(vtxID & 1, (vtxID >> 1) & 1) * 2.0f - 1.0f) * quadRadius;
 
         o.pos = quadPos;
@@ -88,12 +89,12 @@ void frag_shadow_caster(v2f_shadow_caster i, out float outDepth : SV_Depth)
 {
     float r2 = dot(i.pos, i.pos);
     float alpha = saturate(exp(-r2) * i.splatOpacity);
-    float cutoff = GetShadowCasterCutoff();
-    if (alpha < cutoff)
+    float fragCutoff = GetShadowFragmentCutoff();
+    if (alpha < fragCutoff)
         discard;
 
     float solidThresh = _ShadowCasterParams.y > 0.0f ? _ShadowCasterParams.y : 0.85f;
-    if (solidThresh > cutoff && alpha < solidThresh)
+    if (solidThresh > fragCutoff && alpha < solidThresh)
     {
         uint2 pixel = uint2(i.vertex.xy);
         uint hash = ShadowCasterHash(pixel.x ^ ShadowCasterHash(pixel.y ^ ShadowCasterHash(i.origSplatIdx)));
@@ -102,7 +103,7 @@ void frag_shadow_caster(v2f_shadow_caster i, out float outDepth : SV_Depth)
             discard;
     }
 
-    float radiusSq = CalcShadowCutoffRadiusSq(i.splatOpacity, cutoff);
+    float radiusSq = CalcShadowCutoffRadiusSq(i.splatOpacity, fragCutoff);
     float deltaExit = i.raySigma * sqrt(2.0f * max(0.0f, radiusSq - r2));
     float push = min(_ShadowCasterParams.z * deltaExit, _ShadowCasterParams.w);
     float tShadow = clamp(i.tPlane + push, _LightNearPlaneGS, _LightFarPlaneGS);
