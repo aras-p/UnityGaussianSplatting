@@ -10,6 +10,7 @@ using UnityEngine;
 using UnityEngine.Experimental.Rendering;
 using UnityEngine.Rendering;
 using UnityEngine.XR;
+using SplatProps = GaussianSplatting.Runtime.GaussianSplatRenderer.Props;
 
 namespace GaussianSplatting.Runtime
 {
@@ -56,11 +57,17 @@ namespace GaussianSplatting.Runtime
         readonly Dictionary<GaussianSplatRenderer, MaterialPropertyBlock> m_Splats = new();
         readonly HashSet<Camera> m_CameraCommandBuffersDone = new();
         readonly List<(GaussianSplatRenderer, MaterialPropertyBlock)> m_ActiveSplats = new();
-        readonly RenderTargetIdentifier[] m_ReprojectionTargets =
+        readonly RenderTargetIdentifier[] m_SplatTargets =
         {
             new(GaussianSplatRenderer.Props.GaussianSplatRT),
             new(GaussianSplatRenderer.Props.GaussianSplatDepthRT)
         };
+        readonly HashSet<Camera> m_CamerasForcedIntoTexture = new();
+        static readonly int s_PrivateDepthRT = Shader.PropertyToID("_GSSplatPrivateDepth");
+        static readonly int s_ShadowMaskRT = Shader.PropertyToID("_GSShadowMaskWorkRT");
+        static readonly int s_ShadowMaskTempRT = Shader.PropertyToID("_ShadowMaskTempRT");
+        static readonly int s_FullResShadowMaskRT = Shader.PropertyToID("_FullResShadowMaskRT");
+        static readonly int s_LitSplatRT = Shader.PropertyToID("_GaussianLitSplatRT");
 
         readonly List<GaussianSplatShadowRenderer> m_ShadowRenderers = new();
         RenderTexture m_ActiveShadowCubemap;
@@ -280,6 +287,10 @@ namespace GaussianSplatting.Runtime
             UnityEngine.Object.DestroyImmediate(m_MatComposite);
             UnityEngine.Object.DestroyImmediate(m_MatDebugPoints);
             Camera.onPreCull -= OnPreCullCamera;
+            Camera.onPostRender -= RestoreCameraTarget;
+            foreach (var cam in m_CamerasForcedIntoTexture)
+                if (cam) cam.forceIntoRenderTexture = false;
+            m_CamerasForcedIntoTexture.Clear();
             m_TemporalAccumulator?.Dispose();
             m_TemporalAccumulator = null;
 #if UNITY_EDITOR
@@ -597,53 +608,180 @@ namespace GaussianSplatting.Runtime
                 return;
             }
 
-            InitialClearCmdBuffer(cam);
-            SetWriteDepthGBuffer(m_CommandBuffer, false);
-            SetSoftDepthTest(m_CommandBuffer, false);
-            SetShadowDisabledGlobals(m_CommandBuffer);
-
+            var cmd = InitialClearCmdBuffer(cam);
+            if (!m_MatComposite)
+                EnsureMaterials();
+            if (!m_MatComposite)
+                return;
             var options = GaussianSplatRenderingOptions.instance;
-            bool temporal = options.temporalFilter != StochasticTemporalFilter.None;
-            bool reprojected = options.temporalFilter == StochasticTemporalFilter.Reprojected;
-            m_CommandBuffer.GetTemporaryRT(GaussianSplatRenderer.Props.GaussianSplatRT, -1, -1, 0, FilterMode.Point, GraphicsFormat.R16G16B16A16_SFloat);
-            if (reprojected)
+            var filter = options.temporalFilter;
+            bool temporal = filter != StochasticTemporalFilter.None;
+            bool reprojected = filter == StochasticTemporalFilter.Reprojected;
+            var shadow = options.m_RenderMode == RenderMode.Splats ? GetActiveShadowRenderer() : null;
+            var view = cam.worldToCameraMatrix;
+            var projection = cam.projectionMatrix;
+            var gpuProjection = GL.GetGPUProjectionMatrix(projection, true);
+            bool deferred = shadow && shadow.HasValidDeferredShadowSetup &&
+                shadow.EnsureAndBakeShadowMap(cmd, true, view.determinant > 0f, afterBake: () =>
+                {
+                    if (shadow.enableMeshShadowCasting)
+                        cmd.SetViewProjectionMatrices(view, projection);
+                });
+            if (deferred)
             {
-                // reprojection also writes splat's depth into another MRT target
-                m_CommandBuffer.GetTemporaryRT(GaussianSplatRenderer.Props.GaussianSplatDepthRT, -1, -1, 0, FilterMode.Point, GraphicsFormat.R32_SFloat);
-                m_CommandBuffer.SetRenderTarget(m_ReprojectionTargets, BuiltinRenderTextureType.CurrentActive);
+                shadow.BindShadowMaps(cmd);
+                shadow.SetGlobalShadowParameters(cmd);
             }
             else
-                m_CommandBuffer.SetRenderTarget(GaussianSplatRenderer.Props.GaussianSplatRT, BuiltinRenderTextureType.CurrentActive);
-            m_CommandBuffer.ClearRenderTarget(RTClearFlags.Color, new Color(0, 0, 0, 0), 0, 0);
+                SetShadowDisabledGlobals(cmd);
 
-            // We only need this to determine whether we're rendering into backbuffer or not. However, detection this
-            // way only works in BiRP so only do it here.
-            m_CommandBuffer.SetGlobalTexture(GaussianSplatRenderer.Props.CameraTargetTexture, BuiltinRenderTextureType.CameraTarget);
-
-            // Prepare per-object ranges, then globally sort and draw.
-            Material matComposite = SortAndRenderSplats(cam, m_CommandBuffer);
-
-            // compose
-            m_CommandBuffer.BeginSample(s_ProfCompose);
-            if (temporal)
+            bool msaa = cam.targetTexture ? cam.targetTexture.antiAliasing > 1 :
+                cam.allowMSAA && cam.actualRenderingPath != RenderingPath.DeferredShading && QualitySettings.antiAliasing > 1;
+            bool meshReceive = deferred && shadow.enableMeshShadowReceiving;
+            bool stochastic = options.m_RenderMode == RenderMode.Splats && options.m_Transparency == TransparencyMode.Stochastic;
+            bool privateDepth = stochastic && (msaa || meshReceive);
+            bool softDepth = msaa || privateDepth;
+            // Shadow reconstruction, temporal reprojection, and soft depth testing against _CameraDepthTexture must agree on the render texture projection.
+            if ((deferred || softDepth) && !cam.targetTexture && !cam.forceIntoRenderTexture)
             {
-                m_TemporalAccumulator ??= new GaussianSplatTemporalAccumulator();
-                var filtered = m_TemporalAccumulator.Accumulate(m_CommandBuffer, cam, matComposite, GetTemporalSceneHash(),
-                    options.m_TemporalFilter, cam.pixelWidth, cam.pixelHeight,
-                    GL.GetGPUProjectionMatrix(cam.projectionMatrix, true) * cam.worldToCameraMatrix);
-                m_CommandBuffer.SetGlobalTexture(GaussianSplatRenderer.Props.GaussianSplatRT, filtered);
+                if (m_CamerasForcedIntoTexture.Count == 0)
+                    Camera.onPostRender += RestoreCameraTarget;
+                cam.forceIntoRenderTexture = true;
+                m_CamerasForcedIntoTexture.Add(cam);
+            }
+            // BiRP publishes a single-sample opaque depth texture for shader reads, including for MSAA cameras.
+            RenderTargetIdentifier sceneDepth = BuiltinRenderTextureType.Depth;
+            if (softDepth || meshReceive)
+                cam.depthTextureMode |= DepthTextureMode.Depth;
+
+            var size = new Vector2Int(cam.pixelWidth, cam.pixelHeight);
+            var cameraColor = new RenderTargetIdentifier(BuiltinRenderTextureType.CameraTarget);
+            RenderTargetIdentifier depth = BuiltinRenderTextureType.CurrentActive;
+            if (privateDepth)
+            {
+                var desc = new RenderTextureDescriptor(size.x, size.y, GraphicsFormat.None, GraphicsFormat.D32_SFloat);
+                cmd.GetTemporaryRT(s_PrivateDepthRT, desc, FilterMode.Point);
+                depth = s_PrivateDepthRT;
+            }
+            else if (msaa)
+                depth = BuiltinRenderTextureType.None;
+            else if (deferred)
+                cmd.SetRenderTarget(cameraColor); // Restore the active camera depth after baking shadow faces.
+
+            cmd.SetGlobalVector(SplatProps.CameraTargetTextureTexelSize, Vector4.zero);
+            cmd.SetGlobalVector(GaussianSplatShadowRenderer.CompositeViewportId, Vector4.zero);
+            cmd.SetGlobalInteger(SplatProps.SplatAlreadyLit, 0);
+            cmd.SetGlobalInteger(SplatProps.UseGBufferDepth, deferred ? 1 : 0);
+            // BiRP uses this binding to detect direct-to-backbuffer rendering.
+            cmd.SetGlobalTexture(SplatProps.CameraTargetTexture, cameraColor);
+
+            int width = deferred || softDepth ? size.x : -1;
+            int height = deferred || softDepth ? size.y : -1;
+            cmd.GetTemporaryRT(SplatProps.GaussianSplatRT, width, height, 0, FilterMode.Point, GraphicsFormat.R16G16B16A16_SFloat);
+            int splatDepthRT = deferred ? SplatProps.GaussianDepthRT : SplatProps.GaussianSplatDepthRT;
+            if (deferred || reprojected)
+            {
+                cmd.GetTemporaryRT(splatDepthRT, width, height, 0, FilterMode.Point,
+                    deferred ? GraphicsFormat.R32G32B32A32_SFloat : GraphicsFormat.R32_SFloat);
+                m_SplatTargets[1] = new RenderTargetIdentifier(splatDepthRT);
+                cmd.SetRenderTarget(m_SplatTargets, depth);
             }
             else
+                cmd.SetRenderTarget(SplatProps.GaussianSplatRT, depth);
+            cmd.ClearRenderTarget(privateDepth, true, Color.clear);
+            if (softDepth)
+            {
+                cmd.SetGlobalTexture(SplatProps.CameraDepthTexture, sceneDepth);
+                cmd.SetGlobalVector(SplatProps.CameraZBufferParams,
+                    GaussianSplatShadowRenderer.ComputeZBufferParams(cam.nearClipPlane, cam.farClipPlane));
+                cmd.SetGlobalVector(SplatProps.SoftDepthOrthoParams, GaussianSplatShadowRenderer.ComputeSoftDepthOrthoParams(cam));
+            }
+            SetWriteDepthGBuffer(cmd, deferred);
+            SetSoftDepthTest(cmd, softDepth);
+            var matComposite = SortAndRenderSplats(cam, cmd, gpuProjection, width, height, view);
+            if (deferred)
+                SetWriteDepthGBuffer(cmd, false);
+            if (softDepth)
+                SetSoftDepthTest(cmd, false);
+
+            var maskSize = deferred && shadow.halfResShadow ? Vector2Int.Max(Vector2Int.one, size / 2) : size;
+            bool halfRes = maskSize != size;
+            bool denoise = deferred && shadow.enableDenoiser && shadow.debugViewMode != GaussianSplatShadowRenderer.ShadowDebugViewMode.RawShadow;
+            bool maskOk = false;
+            if (deferred)
+            {
+                cmd.GetTemporaryRT(s_ShadowMaskRT, maskSize.x, maskSize.y, 0, FilterMode.Point, GraphicsFormat.R16_SFloat);
+                if (denoise)
+                    cmd.GetTemporaryRT(s_ShadowMaskTempRT, maskSize.x, maskSize.y, 0, FilterMode.Point, GraphicsFormat.R16_SFloat);
+                if (halfRes)
+                    cmd.GetTemporaryRT(s_FullResShadowMaskRT, size.x, size.y, 0, FilterMode.Point, GraphicsFormat.R16_SFloat);
+                maskOk = shadow.DispatchDeferredShadowMask(cmd, cam, view, gpuProjection, splatDepthRT, s_ShadowMaskRT,
+                    denoise ? s_ShadowMaskTempRT : s_ShadowMaskRT, halfRes ? s_FullResShadowMaskRT : s_ShadowMaskRT,
+                    Vector2.one, size, Vector2.one, maskSize);
+            }
+
+            if (!temporal)
             {
                 m_TemporalAccumulator?.Dispose();
                 m_TemporalAccumulator = null;
             }
-            m_CommandBuffer.SetRenderTarget(BuiltinRenderTextureType.CameraTarget);
-            m_CommandBuffer.DrawProcedural(Matrix4x4.identity, matComposite, 0, MeshTopology.Triangles, 3, 1);
-            m_CommandBuffer.EndSample(s_ProfCompose);
-            m_CommandBuffer.ReleaseTemporaryRT(GaussianSplatRenderer.Props.GaussianSplatRT);
-            if (reprojected)
-                m_CommandBuffer.ReleaseTemporaryRT(GaussianSplatRenderer.Props.GaussianSplatDepthRT);
+
+            bool debug = maskOk && shadow.DispatchDeferredDebugView(cmd, cameraColor, size);
+            bool alreadyLit = maskOk && temporal && !debug;
+            if (matComposite && !debug)
+            {
+                cmd.BeginSample(s_ProfCompose);
+                RenderTargetIdentifier splatForComposite = SplatProps.GaussianSplatRT;
+                if (temporal)
+                {
+                    int temporalHash = GetTemporalSceneHash();
+                    if (alreadyLit)
+                    {
+                        cmd.GetTemporaryRT(s_LitSplatRT, size.x, size.y, 0, FilterMode.Point, GraphicsFormat.R16G16B16A16_SFloat);
+                        cmd.SetRenderTarget(s_LitSplatRT);
+                        cmd.DrawProcedural(Matrix4x4.identity, matComposite, 2, MeshTopology.Triangles, 3);
+                        cmd.SetGlobalTexture(SplatProps.GaussianSplatRT, s_LitSplatRT);
+                        temporalHash = HashCode.Combine(temporalHash, 1, shadow.GetTemporalShadowHash());
+                    }
+                    cmd.SetGlobalInteger(SplatProps.UseGBufferDepth, deferred ? 1 : 0);
+                    m_TemporalAccumulator ??= new GaussianSplatTemporalAccumulator();
+                    splatForComposite = m_TemporalAccumulator.Accumulate(cmd, cam, matComposite, temporalHash, filter,
+                        size.x, size.y, gpuProjection * view, view: view);
+                    cmd.SetGlobalTexture(SplatProps.GaussianSplatRT, splatForComposite);
+                }
+                if (maskOk && meshReceive)
+                    shadow.DispatchMeshReceiveShadow(cmd, splatForComposite, sceneDepth, cameraColor, size);
+                cmd.SetRenderTarget(cameraColor);
+                cmd.SetGlobalInteger(SplatProps.SplatAlreadyLit, alreadyLit ? 1 : 0);
+                cmd.DrawProcedural(Matrix4x4.identity, matComposite, 0, MeshTopology.Triangles, 3);
+                if (alreadyLit)
+                {
+                    cmd.SetGlobalInteger(SplatProps.SplatAlreadyLit, 0);
+                    cmd.ReleaseTemporaryRT(s_LitSplatRT);
+                }
+                cmd.EndSample(s_ProfCompose);
+            }
+
+            if (deferred)
+                cmd.ReleaseTemporaryRT(s_ShadowMaskRT);
+            if (denoise)
+                cmd.ReleaseTemporaryRT(s_ShadowMaskTempRT);
+            if (halfRes)
+                cmd.ReleaseTemporaryRT(s_FullResShadowMaskRT);
+            if (privateDepth)
+                cmd.ReleaseTemporaryRT(s_PrivateDepthRT);
+            if (deferred || reprojected)
+                cmd.ReleaseTemporaryRT(splatDepthRT);
+            cmd.ReleaseTemporaryRT(SplatProps.GaussianSplatRT);
+        }
+
+        void RestoreCameraTarget(Camera cam)
+        {
+            if (m_CamerasForcedIntoTexture.Remove(cam) && cam)
+                cam.forceIntoRenderTexture = false;
+            m_CamerasForcedIntoTexture.RemoveWhere(c => !c);
+            if (m_CamerasForcedIntoTexture.Count == 0)
+                Camera.onPostRender -= RestoreCameraTarget;
         }
     }
 

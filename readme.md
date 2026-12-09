@@ -5,7 +5,7 @@
 **English** · [한국어](./readme.ko.md)
 
 ![Unity 6](https://img.shields.io/badge/Unity-6000.0.81f1-black?logo=unity)
-![Render Pipelines](https://img.shields.io/badge/Pipelines-URP%2017%20%7C%20HDRP%2014%20%26%2017-blue)
+![Render Pipelines](https://img.shields.io/badge/Pipelines-URP%2017%20%7C%20HDRP%2014%20%26%2017%20%7C%20BiRP-blue)
 ![Graphics APIs](https://img.shields.io/badge/APIs-D3D12%20%7C%20Vulkan-orange)
 ![License](https://img.shields.io/badge/License-MIT-green)
 
@@ -56,7 +56,7 @@ Measured in **Unity `6000.0.81f1` URP** (`1920×1080`, NVIDIA GeForce RTX 3080, 
 | Stochastic + Temporal / QTSM 1024 (Dynamic every-frame bake) | `11.44 ms` (`87.4 FPS`) | `8.90 ms` (`112.4 FPS`) | `151.4 MB` |
 | Stochastic + Temporal / QTSM 512 (Dynamic every-frame bake) | `7.78 ms` (`128.6 FPS`) | `7.37 ms` (`135.6 FPS`) | `52.4 MB` |
 
-- **Render Pipelines:** Verified on **URP 17** and **HDRP 17** (Unity `6000.0.81f1`); **HDRP 14** is also supported. The Built-in Render Pipeline (BiRP) renders splats with shader globals set to disable shadows.
+- **Render Pipelines:** Compute Tile QTSM point-light shadows, including bidirectional mesh shadows, are supported in **URP 17**, **HDRP 17**, and the **Built-in Render Pipeline (BiRP)** on Unity `6000.0.81f1`. BiRP was verified on Direct3D 12. **HDRP 14** is also supported.
 - **Graphics APIs:** Verified end-to-end on **Direct3D 12** and **Vulkan** with identical visual output and zero tile overflow. Although [GaussianQuantileShadow.compute](./package/Shaders/Resources/GaussianQuantileShadow.compute) is wave-free Shader Model 5.0, upstream v2.0.0 splat rendering (`GaussianSplatUtilities.compute` / `DeviceRadixSort.hlsl`) requires SM 6.0 wave operations (`wavebasic` / `waveballot`), so full splat rendering requires **D3D12, Vulkan, or Metal** (Direct3D 11 and OpenGL Core do not render splats).
 
 ---
@@ -66,7 +66,7 @@ Measured in **Unity `6000.0.81f1` URP** (`1920×1080`, NVIDIA GeForce RTX 3080, 
 1. Place a binary 3DGS `.ply` or `.spz` file in `Assets/StreamingAssets`. Add a `GaussianSplatRenderer` component and drag the file into its **PLY / SPZ** field.
 2. *(Optional)* Add `GaussianSplatRenderingOptions` to choose **Sorted Blended** or **Stochastic + Temporal** transparency.
 3. Add one `GaussianSplatShadowRenderer` to the scene and assign a Unity **Point Light** to `pointLight`. All active splat renderers are collected automatically.
-4. **URP:** Add `GaussianSplatURPFeature` to your URP Renderer. **HDRP:** Add `GaussianSplatHDRPPass` to a Custom Pass Volume with Injection Point set to **BeforeTransparent**.
+4. **URP:** Add `GaussianSplatURPFeature` to your URP Renderer. **HDRP:** Add `GaussianSplatHDRPPass` to a Custom Pass Volume with Injection Point set to **BeforeTransparent**. In **BiRP**, the camera runs the splat passes automatically.
 
 <details>
 <summary><strong>Inspector Defaults (<code>GaussianSplatShadowRenderer</code>)</strong></summary>

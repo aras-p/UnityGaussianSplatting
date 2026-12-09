@@ -5,7 +5,7 @@
 [English](./readme.md) · **한국어**
 
 ![Unity 6](https://img.shields.io/badge/Unity-6000.0.81f1-black?logo=unity)
-![Render Pipelines](https://img.shields.io/badge/Pipelines-URP%2017%20%7C%20HDRP%2014%20%26%2017-blue)
+![Render Pipelines](https://img.shields.io/badge/Pipelines-URP%2017%20%7C%20HDRP%2014%20%26%2017%20%7C%20BiRP-blue)
 ![Graphics APIs](https://img.shields.io/badge/APIs-D3D12%20%7C%20Vulkan-orange)
 ![License](https://img.shields.io/badge/License-MIT-green)
 
@@ -56,7 +56,7 @@
 | Stochastic + Temporal / QTSM 1024 (매 프레임 동적 베이크) | `11.44 ms` (`87.4 FPS`) | `8.90 ms` (`112.4 FPS`) | `151.4 MB` |
 | Stochastic + Temporal / QTSM 512 (매 프레임 동적 베이크) | `7.78 ms` (`128.6 FPS`) | `7.37 ms` (`135.6 FPS`) | `52.4 MB` |
 
-- **렌더 파이프라인:** Unity `6000.0.81f1`의 **URP 17**과 **HDRP 17**에서 검증했으며 **HDRP 14**도 지원합니다. 빌트인 렌더 파이프라인(BiRP)은 전역 셰이더 변수로 그림자를 끈 상태로 스플랫을 렌더링합니다.
+- **렌더 파이프라인:** Unity `6000.0.81f1`의 **URP 17**, **HDRP 17**, **빌트인 렌더 파이프라인(BiRP)**에서 메시와 스플랫이 서로 그림자를 주고받는 Compute Tile QTSM 점 광원 그림자를 지원합니다. BiRP는 Direct3D 12에서 검증했습니다. **HDRP 14**도 지원합니다.
 - **그래픽스 API:** **Direct3D 12**와 **Vulkan**에서 동일한 렌더링 품질과 타일 오버플로 `0`을 검증했습니다. [GaussianQuantileShadow.compute](./package/Shaders/Resources/GaussianQuantileShadow.compute) 자체는 웨이브 연산 없는 Shader Model 5.0이지만, 업스트림 v2.0.0 스플랫 렌더러(`GaussianSplatUtilities.compute` / `DeviceRadixSort.hlsl`)가 SM 6.0 웨이브 연산(`wavebasic` / `waveballot`)을 요구하므로 전체 스플랫 렌더링에는 **D3D12, Vulkan 또는 Metal**이 필요합니다 (Direct3D 11 및 OpenGL Core에서는 스플랫이 출력되지 않습니다).
 
 ---
@@ -66,7 +66,7 @@
 1. 바이너리 3DGS `.ply` 또는 `.spz` 파일을 `Assets/StreamingAssets`에 넣습니다. 게임 오브젝트에 `GaussianSplatRenderer`를 추가하고 파일을 **PLY / SPZ** 필드로 끌어다 놓습니다.
 2. *(선택)* 투명도 처리 방식을 바꾸려면 `GaussianSplatRenderingOptions`를 추가해 **Sorted Blended** 또는 **Stochastic + Temporal**을 선택합니다.
 3. 씬에 `GaussianSplatShadowRenderer`를 하나 추가하고 `pointLight`에 Unity **Point Light**를 할당합니다. 활성 스플랫 렌더러는 자동으로 수집됩니다.
-4. **URP:** 렌더러에 `GaussianSplatURPFeature`를 추가합니다. **HDRP:** Custom Pass Volume에 `GaussianSplatHDRPPass`를 추가하고 Injection Point를 **BeforeTransparent**로 설정합니다.
+4. **URP:** 렌더러에 `GaussianSplatURPFeature`를 추가합니다. **HDRP:** Custom Pass Volume에 `GaussianSplatHDRPPass`를 추가하고 Injection Point를 **BeforeTransparent**로 설정합니다. **BiRP**에서는 카메라가 스플랫 렌더링 패스를 자동으로 실행합니다.
 
 <details>
 <summary><strong>주요 인스펙터 기본값 (<code>GaussianSplatShadowRenderer</code>)</strong></summary>
