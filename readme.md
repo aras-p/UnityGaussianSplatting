@@ -1,18 +1,59 @@
 [한국어](./readme.ko.md)
 
-# Unity Gaussian Splatting with deferred point-light shadows
+# Unity Gaussian Splatting with point-light shadows
 
-This fork builds on UnityGaussianSplatting v2.0.0 and supports Unity 6 URP 17, HDRP 14/17 and the Built-in Render Pipeline (BiRP). Place a binary 3DGS `.ply` or `.spz` (v1–v4) in `Assets/StreamingAssets` and drag it onto the **PLY / SPZ** field of a `GaussianSplatRenderer`. The renderer loads the file directly. Upstream v2 removed the built-in splat editor and `GaussianCutout`. URP and HDRP support has been verified on Unity 6000.0.81f1.
+Based on [aras-p/UnityGaussianSplatting](https://github.com/aras-p/UnityGaussianSplatting) v2.0.0, this fork adds deterministic volumetric point-light shadows and lets splats and Unity meshes cast shadows on each other.
+The full deferred shadow path with quantile transmittance shadow maps (QTSM) runs on URP and HDRP, verified with URP 17 and HDRP 17 on Unity `6000.0.81f1`.
+HDRP 14 is also supported. The Built-in Render Pipeline (BiRP) renders splats with shader globals set to disable shadows.
 
-Add `GaussianSplatRenderingOptions` to choose global multi-object sorting (**Sorted Blended**) or stochastic transparency with temporal reprojection. Shaders in [package/Shaders/Resources/](./package/Shaders/Resources/) load through `Resources.Load` without manual assignment or a build-stripping processor.
+## Quick Start
 
-## Set up point-light shadows
+1. Put a binary 3DGS `.ply` or `.spz` file in `Assets/StreamingAssets`. Add a `GaussianSplatRenderer` and drag the file into its **PLY / SPZ** field.
+2. Optionally add `GaussianSplatRenderingOptions` to choose **Sorted Blended** or **Stochastic + Temporal** transparency.
+3. Add one `GaussianSplatShadowRenderer` to the scene and assign a Unity **Point Light** to `pointLight`. The component collects all active splat renderers.
+4. In URP, add `GaussianSplatURPFeature` to the renderer. In HDRP, add `GaussianSplatHDRPPass` to a Custom Pass Volume and set its injection point to **BeforeTransparent**.
 
-Add one standalone `GaussianSplatShadowRenderer` to a GameObject and assign a point light to `pointLight`. It collects all active `GaussianSplatRenderer` instances into a shared six-face point-light shadow map. The shadow component can live on its own GameObject. In URP, add `GaussianSplatURPFeature` to the renderer. In HDRP, add `GaussianSplatHDRPPass` to a Custom Pass Volume and set its injection point to **BeforeTransparent**. **AfterPostProcess** disables mesh shadow receiving.
+## Key Features
 
-1. **Shadow backend.** The Inspector defaults to `ShadowBackendMode.QuantileTransmittance`. `GaussianQuantileShadow.compute` bins splats into 8×8 tiles on SM5.0 without wave operations. It accumulates Beer–Lambert optical depth in Q16.16 fixed point across 16 adaptive depth bins, independent of splat order. It stores the depths where optical depth reaches 0.02, 0.10, 0.35 and 1.40 in six-slice `RGBAHalf` `Texture2DArray` targets, with an `RGBAFloat` fallback. In Sorted Blended mode this removes binary stochastic speckle on translucent grass, foliage and floaters and reduces self-shadow acne without temporal filtering. Select `StochasticDepth` in the Inspector for the legacy backend.
-2. **Camera G-buffer.** Sorted mode writes two render targets. Continuous receiver-depth weighting (`receiverDepthAlphaCutoff`, `receiverDepthAlphaPower`) keeps faint foreground floaters from punching holes in background shadows. Stochastic + Temporal shades in linear space before accumulation and uses a private `D32_SFloat` depth target when needed.
-3. **Deferred resolve.** [GaussianDeferredShadow.shader](./package/Shaders/Resources/GaussianDeferredShadow.shader) reconstructs surface normals and applies receiver-plane, variance and normal bias. Interleaved gradient noise rotates Poisson samples for PCF/PCSS. An à-trous cross-bilateral filter denoises the shadows, with bilateral upsampling at half resolution. The composite supports shadow tint, smooth far fade and preservation of baked shadows. Use `debugViewMode` to inspect depth, normals, depth variance, raw shadows or denoised shadows. Sorted Blended reconstructs splat normals from one-pixel neighbors, rejecting depth jumps above an adaptive threshold. (`receiverDepthAlphaCutoff = 0.0`, `receiverDepthAlphaPower = 1.0`, `denoiserNormalPower = 6.0` by default.)
-4. **Mesh interaction.** Opaque and cutout mesh casters inside the light AABB can shadow splats. Caster handling supports URP, BiRP and HDRP Lit, including HDRP shadow thresholds (`_UseShadowThreshold`, `_AlphaCutoffShadow`), alpha remapping (`_AlphaRemapMin`, `_AlphaRemapMax`) and `ShadowCastingMode.TwoSided`. Enable `enableMeshShadowReceiving` and adjust `meshShadowStrength` for splats to shadow meshes. This path supports closest-sample MSAA depth resolve and single-pass or multipass XR.
+### Compute Tile QTSM
 
-Phase 4 Compute Tile QTSM bakes both shadow directions together. Passes 4–7 of `ShadowCasterMesh.shader` write linear face depth for opaque and cutout meshes, including two-sided variants, into a six-slice `R32_SFloat` array. Splats receive splat transmittance multiplied by mesh visibility. For mesh receivers, `MeshReceiveShadow` calls `SampleGaussianSplatOnlyPointShadow` in `GaussianShadowCommon.hlsl` to read splat transmittance alone, so the mesh never shadows itself through this pass.
+- The default backend, `ShadowBackendMode.QuantileTransmittance`, uses [GaussianQuantileShadow.compute](./package/Shaders/Resources/GaussianQuantileShadow.compute) to bin splats into 8×8 tiles on Shader Model 5.0 GPUs without wave operations.
+- Each pixel accumulates Beer–Lambert optical depth across 16 adaptive depth bins. Q16.16 fixed-point addition makes the sum independent of splat order.
+- A six-slice `RGBAHalf` `Texture2DArray` stores the depths where optical depth reaches τ = 0.02, 0.10, 0.35 and 1.40, with `RGBAFloat` as a fallback. Sampling bilinearly blends transmittance over 2×2 texels.
+- Up to 1 million splats, each tile accepts 1,024 entries. The limit drops to 512 through 2.5 million splats and 256 above that. Above 2.5 million, or with the float fallback, each face is capped at 512×512.
+- Select `StochasticDepth` in the Inspector to use the legacy backend.
+
+### Sorted Blended and Stochastic + Temporal
+
+- **Sorted Blended** smooths receiver depth with a 3×3 bilateral filter and fits a weighted plane to a 3×3 neighborhood for splat normals. Low-alpha halo masking and light-direction variance bias suppress edge artifacts without temporal filtering.
+- **Stochastic + Temporal** shades in linear space before temporal reprojection and uses a private `D32_SFloat` depth target when needed.
+
+### Bidirectional Unity mesh shadows
+
+- **Meshes cast onto splats.** A single QTSM bake includes a linear mesh depth array (`R32_SFloat`). Passes 4–7 of [ShadowCasterMesh.shader](./package/Shaders/Resources/ShadowCasterMesh.shader) handle opaque and cutout casters, including two-sided variants. Skinned meshes and HDRP Lit alpha cutoffs and remapping are supported.
+- **Splats cast onto meshes.** Enable `enableMeshShadowReceiving`. The mesh pass calls [`SampleGaussianSplatOnlyPointShadow`](./package/Shaders/Resources/GaussianShadowCommon.hlsl) to sample splat transmittance alone, preventing mesh self-shadowing in this pass. It supports closest-sample MSAA depth resolve and single-pass or multipass XR.
+
+### Deferred resolve and debug views
+
+- Receiver-plane bias and interleaved gradient noise (IGN) rotation reduce artifacts in Poisson PCF. Optional PCSS weights blockers by opacity (`1 − T`, where `T` is transmittance).
+- [GaussianDeferredShadow.shader](./package/Shaders/Resources/GaussianDeferredShadow.shader) applies optional à-trous bilateral denoising and bilateral upsampling for half-resolution shadows. The composite supports shadow tint, baked-shadow preservation and a far-distance fade.
+- Set `debugViewMode` to `Depth`, `Normal`, `DepthVariance`, `RawShadow` or `DenoisedShadow` to inspect the result.
+
+## Key Inspector Defaults
+
+Defaults for a new [GaussianSplatShadowRenderer](./package/Runtime/GaussianSplatShadowRenderer.cs) component.
+
+| Setting | Default |
+| --- | --- |
+| `shadowBackendMode` | `QuantileTransmittance` |
+| `shadowCubemapResolution` | `1024` |
+| `lightNearPlane` / `lightFarPlane` | `0.5` / `100.0` |
+| `shadowBias` / `shadowNormalBias` / `shadowVarianceBias` | `0.01` / `1.25` / `2.0` |
+| `shadowSoftnessQuality` / `pcfFilterRadius` | `Medium` / `1.5` |
+| `receiverDepthAlphaCutoff` / `receiverDepthAlphaPower` | `0.0` / `1.0` |
+| `enablePCSS` / `lightRadius` | `false` / `0.15` |
+| `enableDenoiser` / `denoiserNormalPower` | `true` / `6.0` |
+| `halfResShadow` | `false` |
+| `enableMeshShadowCasting` / `enableMeshShadowReceiving` | `true` / `false` |
+| `meshShadowStrength` | `0.75` |
+| `debugViewMode` | `None` |
