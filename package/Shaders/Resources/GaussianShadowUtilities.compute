@@ -1,0 +1,149 @@
+// SPDX-License-Identifier: MIT
+#define GROUP_SIZE 1024
+
+#pragma kernel CSCalcSharedLightData
+#pragma kernel CSCalcLightViewData
+#pragma kernel CSResetLightIndirectArgs
+
+#pragma require wavebasic
+#pragma require waveballot
+#pragma use_dxc
+
+#include "GaussianSplatting.hlsl"
+
+uint _SplatCount;
+uint _SplatOffset;
+float _SplatScale;
+float _SplatOpacityScale;
+
+void DecomposeCovariance(float3 cov2d, out float2 v1, out float2 v2)
+{
+    // same as in antimatter15/splat
+    float diag1 = cov2d.x, diag2 = cov2d.z, offDiag = cov2d.y;
+    float mid = 0.5f * (diag1 + diag2);
+    float radius = length(float2((diag1 - diag2) / 2.0, offDiag));
+    float lambda1 = mid + radius;
+    float lambda2 = max(mid - radius, 0.1);
+
+    // diagonal covariance already has axis-aligned eigenvectors, avoid normalizing (0,0)
+    float2 diagVec = offDiag == 0
+        ? (diag1 >= diag2 ? float2(1, 0) : float2(0, 1))
+        : normalize(float2(offDiag, lambda1 - diag1));
+    diagVec.y = -diagVec.y;
+    float maxSize = 4096.0;
+    v1 = min(sqrt(2.0 * lambda1), maxSize) * diagVec;
+    v2 = min(sqrt(2.0 * lambda2), maxSize) * float2(diagVec.y, -diagVec.x);
+}
+
+RWStructuredBuffer<SharedLightData> _SharedLightDataOutput;
+StructuredBuffer<SharedLightData> _SharedLightDataInput;
+float4 _ShadowFloaterParams; // min opacity, max floater scale, max floater opacity
+
+[numthreads(GROUP_SIZE,1,1)]
+void CSCalcSharedLightData(uint3 id : SV_DispatchThreadID)
+{
+    uint idx = id.x;
+    if (idx >= _SplatCount)
+        return;
+
+    SplatData splat = LoadSplatGeometry(idx);
+    float opacity = min(splat.opacity * _SplatOpacityScale, 65000.0f);
+    float3 scaledSize = abs(splat.scale * _SplatScale);
+    float maxAxis = max(scaledSize.x, max(scaledSize.y, scaledSize.z));
+    if (opacity < max(_ShadowFloaterParams.x, 1.0f / 255.0f) ||
+        (_ShadowFloaterParams.y > 0.0f && maxAxis > _ShadowFloaterParams.y && opacity < _ShadowFloaterParams.z))
+    {
+        _SharedLightDataOutput[_SplatOffset + idx] = (SharedLightData)0;
+        return;
+    }
+
+    SharedLightData sharedLightData;
+    sharedLightData.splatLocalPos = splat.pos;
+    sharedLightData.rot = splat.rot;
+    sharedLightData.scale = scaledSize;
+    sharedLightData.opacity = opacity;
+    _SharedLightDataOutput[_SplatOffset + idx] = sharedLightData;
+}
+
+float4x4 _LightMVPMatrix;
+float4x4 _LightModelViewMatrix;
+float4x4 _LightProjMatrix;
+float4 _LightScreenParams;
+float _ShadowAlphaCutoff;
+float _ShadowMinOpacity;
+float _LightObjectMaxScale;
+float _LightNearPlaneGS;
+float _LightFarPlaneGS;
+
+RWStructuredBuffer<LightViewData> _LightSplatViewDataOutput;
+RWStructuredBuffer<uint> _LightIndirectArgs;
+
+[numthreads(GROUP_SIZE,1,1)]
+void CSCalcLightViewData(uint3 id : SV_DispatchThreadID)
+{
+    uint idx = id.x;
+    bool visible = false;
+    LightViewData lightView = (LightViewData)0;
+
+    if (idx < _SplatCount)
+    {
+        SharedLightData sharedLightData = _SharedLightDataInput[_SplatOffset + idx];
+        float opacity = sharedLightData.opacity;
+        float fragCutoff = max(_ShadowAlphaCutoff, 1.0f / 255.0f);
+        float peakCutoff = max(max(_ShadowMinOpacity, fragCutoff), 1.0f / 255.0f);
+        if (opacity >= peakCutoff)
+        {
+            float4 centerLightClipPos = mul(_LightMVPMatrix, float4(sharedLightData.splatLocalPos, 1.0f));
+            float w = centerLightClipPos.w;
+            if (w > 0.0001f && w >= _LightNearPlaneGS && w <= _LightFarPlaneGS)
+            {
+                float3x3 rotScale = CalcMatrixFromRotationScale(sharedLightData.rot, sharedLightData.scale);
+                float3 cov3d0, cov3d1;
+                CalcCovariance3D(rotScale, cov3d0, cov3d1);
+                float quadRadius = sqrt(CalcShadowCutoffRadiusSq(opacity, fragCutoff)) + 0.01f;
+                // Include the clamped projection Jacobian and low-pass covariance padding.
+                float traceV = max(0.0f, cov3d0.x + cov3d1.x + cov3d1.z);
+                float margin = quadRadius * (6.0f * _LightObjectMaxScale * sqrt(traceV) + 4.0f * w / max(_LightScreenParams.x, 1.0f));
+                if (abs(centerLightClipPos.x) <= w + margin && abs(centerLightClipPos.y) <= w + margin)
+                {
+                    float3 cov2d = CalcCovariance2D(sharedLightData.splatLocalPos, cov3d0, cov3d1,
+                        _LightModelViewMatrix, _LightProjMatrix, _LightScreenParams);
+                    DecomposeCovariance(cov2d, lightView.axis1, lightView.axis2);
+
+                    float2 extentNdc = (abs(lightView.axis1) + abs(lightView.axis2)) * quadRadius * 2.0f / _LightScreenParams.xy;
+                    float2 centerNdc = centerLightClipPos.xy / w;
+                    if (all(abs(centerNdc) <= 1.0f + extentNdc))
+                    {
+                        lightView.centerClipPos = centerLightClipPos;
+                        lightView.opacity = opacity;
+                        CalcEllipsoidDepthPlane(sharedLightData.splatLocalPos, sharedLightData.rot, sharedLightData.scale,
+                            _LightModelViewMatrix, _LightProjMatrix, lightView.depthGrad, lightView.raySigma);
+                        lightView.origSplatIdx = _SplatOffset + idx;
+                        visible = true;
+                    }
+                }
+            }
+        }
+    }
+
+    uint laneOffset = WavePrefixCountBits(visible);
+    uint waveCount = WaveActiveCountBits(visible);
+    bool firstLane = WaveIsFirstLane();
+    uint waveBase = 0;
+    if (waveCount > 0 && firstLane)
+        InterlockedAdd(_LightIndirectArgs[1], waveCount, waveBase);
+    waveBase = WaveReadLaneFirst(waveBase);
+
+    if (visible)
+        _LightSplatViewDataOutput[waveBase + laneOffset] = lightView;
+}
+
+[numthreads(1,1,1)]
+void CSResetLightIndirectArgs(uint3 id : SV_DispatchThreadID)
+{
+    _LightIndirectArgs[0] = 6; // indices per quad
+    _LightIndirectArgs[1] = 0; // visible instance count
+    _LightIndirectArgs[2] = 0;
+    _LightIndirectArgs[3] = 0;
+    _LightIndirectArgs[4] = 0;
+}

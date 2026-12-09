@@ -1,0 +1,532 @@
+// SPDX-License-Identifier: MIT
+#pragma kernel CSQtsmCalcSharedLightData
+#pragma kernel CSQtsmClearFace
+#pragma kernel CSQtsmProjectAndCount
+#pragma kernel CSQtsmPrefixSumBlocks
+#pragma kernel CSQtsmPrefixSumBlockTotals
+#pragma kernel CSQtsmAddBlockOffsets
+#pragma kernel CSQtsmScatterTiles
+#pragma kernel CSQtsmEvaluateFace
+
+#include "GaussianSplatting.hlsl"
+
+#define QTSM_SCAN_SIZE 256
+#define QTSM_TILE_SIZE 8
+#define QTSM_CHUNK_SIZE 64
+#define QTSM_BIN_COUNT 16
+#define QTSM_STRADDLES_NEAR (1u << 31) // Spare high bit in the packed minimum tile.
+
+struct QtsmProjectedSplat
+{
+    float2 centerPx;
+    float2 invAxisX;
+    float2 invAxisY;
+    float2 depthGrad;
+    float t0;
+    float sigma;
+    float opacity;
+    float radiusSq;
+    uint tileRect0;
+    uint tileRect1;
+};
+
+StructuredBuffer<SharedLightData> _SharedLightDataInput;
+RWStructuredBuffer<SharedLightData> _SharedLightDataOutput;
+RWStructuredBuffer<QtsmProjectedSplat> _QtsmProjectedSplats;
+RWStructuredBuffer<uint> _QtsmTileCounts;
+RWStructuredBuffer<uint> _QtsmTileOffsets;
+RWStructuredBuffer<uint> _QtsmTileCursors;
+RWStructuredBuffer<uint> _QtsmBlockSums;
+RWStructuredBuffer<uint> _QtsmTileSplatIds;
+RWStructuredBuffer<uint> _QtsmWideSplatIds;
+RWStructuredBuffer<uint> _QtsmCounters; // projected count, tile references, wide count, overflow flags
+
+RWTexture2DArray<float4> _QtsmCrossingsOut;
+RWTexture2DArray<float4> _QtsmMetaOut;
+
+uint _SplatCount;
+uint _SplatOffset;
+float _SplatScale;
+float _SplatOpacityScale;
+float4 _ShadowFloaterParams;
+uint _QtsmMaxProjectedSplats;
+float4x4 _LightMVPMatrix;
+float4x4 _LightModelViewMatrix;
+float4x4 _LightProjMatrix;
+float4 _LightScreenParams;
+float _LightNearPlaneGS;
+float _LightFarPlaneGS;
+float _ShadowAlphaCutoff;
+float _ShadowMinOpacity;
+float4 _ShadowCasterParams;
+uint _QtsmFaceIndex;
+uint _QtsmTilesX;
+uint _QtsmTilesY;
+uint _QtsmNumTiles;
+uint _QtsmNumBlocks;
+uint _QtsmMaxSplatsPerTile;
+uint _QtsmMaxFaceRefs;
+uint _QtsmMaxWideSplats;
+
+[numthreads(256,1,1)]
+void CSQtsmCalcSharedLightData(uint3 id : SV_DispatchThreadID)
+{
+    uint idx = id.x;
+    if (idx >= _SplatCount)
+        return;
+
+    SplatData splat = LoadSplatGeometry(idx);
+    float opacity = min(splat.opacity * _SplatOpacityScale, 65000.0f);
+    float3 scaledSize = abs(splat.scale * _SplatScale);
+    float maxAxis = max(scaledSize.x, max(scaledSize.y, scaledSize.z));
+    if (opacity < max(_ShadowFloaterParams.x, 1.0f / 255.0f) ||
+        (_ShadowFloaterParams.y > 0.0f && maxAxis > _ShadowFloaterParams.y && opacity < _ShadowFloaterParams.z))
+    {
+        _SharedLightDataOutput[_SplatOffset + idx] = (SharedLightData)0;
+        return;
+    }
+
+    SharedLightData sharedLightData;
+    sharedLightData.splatLocalPos = splat.pos;
+    sharedLightData.rot = splat.rot;
+    sharedLightData.scale = scaledSize;
+    sharedLightData.opacity = opacity;
+    _SharedLightDataOutput[_SplatOffset + idx] = sharedLightData;
+}
+
+uint QtsmPackTile(uint2 tile)
+{
+    return tile.x | (tile.y << 16);
+}
+
+uint2 QtsmUnpackTile(uint packed)
+{
+    return uint2(packed & 0xffffu, (packed & ~QTSM_STRADDLES_NEAR) >> 16);
+}
+
+bool QtsmIsWide(QtsmProjectedSplat splat, uint2 minTile, uint2 maxTile)
+{
+    uint2 size = maxTile - minTile + 1;
+    return size.x * size.y > 64u || (splat.tileRect0 & QTSM_STRADDLES_NEAR) != 0u;
+}
+
+[numthreads(256,1,1)]
+void CSQtsmClearFace(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x < _QtsmNumTiles)
+    {
+        _QtsmTileCounts[id.x] = 0;
+        _QtsmTileCursors[id.x] = 0;
+    }
+    if (id.x < 4u)
+        _QtsmCounters[id.x] = 0;
+}
+
+float QtsmFragmentCutoff()
+{
+    return max(_ShadowAlphaCutoff, 1.0f / 255.0f);
+}
+
+float QtsmMaxPlaneDelta(float sigma)
+{
+    return max(0.02f, sigma * 6.0f + 0.5f);
+}
+
+float QtsmIntervalWidth(float delta, float rawStart)
+{
+    return max(delta, 1e-4f * max(rawStart, 1.0f));
+}
+
+bool QtsmTryProject(uint index, out QtsmProjectedSplat splat, out uint2 minTile, out uint2 maxTile)
+{
+    splat = (QtsmProjectedSplat)0;
+    minTile = 0;
+    maxTile = 0;
+    bool result = false;
+
+    if (index < _SplatCount)
+    {
+        SharedLightData source = _SharedLightDataInput[_SplatOffset + index];
+        float fragCutoff = QtsmFragmentCutoff();
+        if (source.opacity >= max(_ShadowMinOpacity, fragCutoff))
+        {
+            float4 centerClip = mul(_LightMVPMatrix, float4(source.splatLocalPos, 1.0f));
+            if (centerClip.w > 0.0001f && all(isfinite(centerClip)))
+            {
+                splat.centerPx = (0.5f + 0.5f * (centerClip.xy / centerClip.w)) * _LightScreenParams.xy;
+                splat.t0 = centerClip.w;
+                splat.opacity = source.opacity;
+                splat.radiusSq = CalcShadowCutoffRadiusSq(source.opacity, fragCutoff);
+                if (splat.radiusSq > 0.0f)
+                {
+                    float3x3 rotationScale = CalcMatrixFromRotationScale(source.rot, source.scale);
+                    float3 cov3d0, cov3d1;
+                    CalcCovariance3D(rotationScale, cov3d0, cov3d1);
+                    float3 cov = CalcCovariance2D(source.splatLocalPos, cov3d0, cov3d1, _LightModelViewMatrix, _LightProjMatrix, _LightScreenParams);
+                    if (all(isfinite(cov)))
+                    {
+                        // The helper mirrors Y in the covariance. Undo that sign before factoring in raw NDC.
+                        float stdX = sqrt(cov.x);
+                        float lowerY = -cov.y / stdX;
+                        float stdY = sqrt(max(0.3f, cov.z - lowerY * lowerY));
+                        float cutoffRadius = sqrt(2.0f * splat.radiusSq);
+                        float2 extent = cutoffRadius * float2(stdX, length(float2(lowerY, stdY)));
+                        float2 minPx = splat.centerPx - extent;
+                        float2 maxPx = splat.centerPx + extent;
+                        if (!(any(maxPx < 0.0f) || any(minPx >= _LightScreenParams.xy)))
+                        {
+                            float invX = rsqrt(2.0f) / stdX;
+                            float invY = rsqrt(2.0f) / stdY;
+                            splat.invAxisX = float2(invX, 0.0f);
+                            splat.invAxisY = float2(-lowerY / stdX * invY, invY);
+                            CalcEllipsoidDepthPlane(source.splatLocalPos, source.rot, source.scale,
+                                _LightModelViewMatrix, _LightProjMatrix, splat.depthGrad, splat.sigma);
+
+                            // Bound the tilted plane over the projected ellipse, then include its full ray interval.
+                            float2 depthGradPx = splat.depthGrad * 2.0f / _LightScreenParams.xy;
+                            float2 planeAxes = float2(dot(depthGradPx, float2(stdX, lowerY)), depthGradPx.y * stdY);
+                            float planeReach = min(QtsmMaxPlaneDelta(splat.sigma), cutoffRadius * length(planeAxes));
+                            float halfDepth = cutoffRadius * splat.sigma;
+                            float radius3D = cutoffRadius * length(mul(_LightModelViewMatrix[2].xyz, rotationScale));
+                            float minPush = min(min(0.0f, _ShadowCasterParams.z * halfDepth), _ShadowCasterParams.w);
+                            float maxPush = min(max(0.0f, _ShadowCasterParams.z * halfDepth), _ShadowCasterParams.w);
+                            float minStart = splat.t0 - planeReach + minPush;
+                            float maxStart = splat.t0 + planeReach + maxPush;
+                            float maxEnd = maxStart + QtsmIntervalWidth(halfDepth, maxStart);
+                            if (!(max(maxEnd, splat.t0 + radius3D) <= _LightNearPlaneGS ||
+                                  min(minStart, splat.t0 - radius3D) >= _LightFarPlaneGS))
+                            {
+                                bool straddlesNear = minStart < _LightNearPlaneGS && maxEnd > _LightNearPlaneGS;
+                                float2 tileLimit = float2(_QtsmTilesX - 1u, _QtsmTilesY - 1u);
+                                minTile = (uint2)clamp(floor(minPx / QTSM_TILE_SIZE), 0.0f, tileLimit);
+                                maxTile = (uint2)clamp(floor(maxPx / QTSM_TILE_SIZE), 0.0f, tileLimit);
+                                splat.tileRect0 = QtsmPackTile(minTile) | (straddlesNear ? QTSM_STRADDLES_NEAR : 0u);
+                                splat.tileRect1 = QtsmPackTile(maxTile);
+                                result = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    return result;
+}
+
+groupshared uint s_QtsmGroupProjectedCount;
+groupshared uint s_QtsmGroupProjectedBase;
+
+[numthreads(256,1,1)]
+void CSQtsmProjectAndCount(uint3 id : SV_DispatchThreadID, uint groupIndex : SV_GroupIndex)
+{
+    if (groupIndex == 0)
+        s_QtsmGroupProjectedCount = 0u;
+    GroupMemoryBarrierWithGroupSync();
+
+    QtsmProjectedSplat splat;
+    uint2 minTile, maxTile;
+    bool keep = QtsmTryProject(id.x, splat, minTile, maxTile);
+    uint localSlot = 0u;
+    if (keep)
+        InterlockedAdd(s_QtsmGroupProjectedCount, 1u, localSlot);
+    GroupMemoryBarrierWithGroupSync();
+
+    if (groupIndex == 0 && s_QtsmGroupProjectedCount > 0u)
+        InterlockedAdd(_QtsmCounters[0], s_QtsmGroupProjectedCount, s_QtsmGroupProjectedBase);
+    GroupMemoryBarrierWithGroupSync();
+
+    if (!keep)
+        return;
+
+    uint projectedId = s_QtsmGroupProjectedBase + localSlot;
+    if (projectedId >= _QtsmMaxProjectedSplats)
+    {
+        InterlockedOr(_QtsmCounters[3], 8u);
+        return;
+    }
+
+    _QtsmProjectedSplats[projectedId] = splat;
+    if (QtsmIsWide(splat, minTile, maxTile))
+    {
+        uint wideSlot;
+        InterlockedAdd(_QtsmCounters[2], 1u, wideSlot);
+        if (wideSlot < _QtsmMaxWideSplats)
+            _QtsmWideSplatIds[wideSlot] = projectedId;
+        else
+            InterlockedOr(_QtsmCounters[3], 4u);
+        return;
+    }
+
+    for (uint y = minTile.y; y <= maxTile.y; ++y)
+    {
+        for (uint x = minTile.x; x <= maxTile.x; ++x)
+        {
+            uint previous;
+            InterlockedAdd(_QtsmTileCounts[y * _QtsmTilesX + x], 1u, previous);
+            if (previous >= _QtsmMaxSplatsPerTile)
+                InterlockedOr(_QtsmCounters[3], 1u);
+        }
+    }
+}
+
+groupshared uint s_QtsmScan[QTSM_SCAN_SIZE];
+
+uint QtsmAddFaceRefs(uint left, uint right)
+{
+    return left + min(right, _QtsmMaxFaceRefs - left);
+}
+
+uint QtsmScanBlock(uint lane, uint count)
+{
+    s_QtsmScan[lane] = min(count, _QtsmMaxFaceRefs);
+    GroupMemoryBarrierWithGroupSync();
+
+    [unroll]
+    for (uint stride = 1; stride < QTSM_SCAN_SIZE; stride <<= 1)
+    {
+        uint previous = s_QtsmScan[max(lane, stride) - stride];
+        uint total = QtsmAddFaceRefs(s_QtsmScan[lane], lane >= stride ? previous : 0u);
+        GroupMemoryBarrierWithGroupSync();
+        s_QtsmScan[lane] = total;
+        GroupMemoryBarrierWithGroupSync();
+    }
+
+    return lane > 0 ? s_QtsmScan[max(lane, 1u) - 1u] : 0u;
+}
+
+[numthreads(256,1,1)]
+void CSQtsmPrefixSumBlocks(uint3 id : SV_DispatchThreadID, uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
+{
+    uint count = 0;
+    if (id.x < _QtsmNumTiles)
+        count = min(_QtsmTileCounts[id.x], _QtsmMaxSplatsPerTile);
+
+    uint offset = QtsmScanBlock(lane, count);
+    if (id.x < _QtsmNumTiles)
+        _QtsmTileOffsets[id.x] = offset;
+    if (lane == 0)
+        _QtsmBlockSums[group.x] = s_QtsmScan[QTSM_SCAN_SIZE - 1];
+}
+
+[numthreads(256,1,1)]
+void CSQtsmPrefixSumBlockTotals(uint lane : SV_GroupIndex)
+{
+    uint count = 0;
+    if (lane < _QtsmNumBlocks)
+        count = _QtsmBlockSums[lane];
+
+    uint offset = QtsmScanBlock(lane, count);
+    if (lane < _QtsmNumBlocks)
+        _QtsmBlockSums[lane] = offset;
+    if (lane == 0)
+        _QtsmCounters[1] = s_QtsmScan[QTSM_SCAN_SIZE - 1];
+}
+
+[numthreads(256,1,1)]
+void CSQtsmAddBlockOffsets(uint3 id : SV_DispatchThreadID, uint3 group : SV_GroupID)
+{
+    if (id.x >= _QtsmNumTiles)
+        return;
+
+    uint offset = QtsmAddFaceRefs(_QtsmTileOffsets[id.x], _QtsmBlockSums[group.x]);
+    _QtsmTileOffsets[id.x] = offset;
+    if (min(_QtsmTileCounts[id.x], _QtsmMaxSplatsPerTile) > _QtsmMaxFaceRefs - offset)
+        InterlockedOr(_QtsmCounters[3], 2u);
+}
+
+[numthreads(256,1,1)]
+void CSQtsmScatterTiles(uint3 id : SV_DispatchThreadID)
+{
+    uint projectedCount = min(_QtsmCounters[0], _QtsmMaxProjectedSplats);
+    if (id.x >= projectedCount)
+        return;
+
+    QtsmProjectedSplat splat = _QtsmProjectedSplats[id.x];
+    uint2 minTile = QtsmUnpackTile(splat.tileRect0);
+    uint2 maxTile = QtsmUnpackTile(splat.tileRect1);
+    if (QtsmIsWide(splat, minTile, maxTile))
+        return;
+
+    for (uint y = minTile.y; y <= maxTile.y; ++y)
+    {
+        for (uint x = minTile.x; x <= maxTile.x; ++x)
+        {
+            uint tile = y * _QtsmTilesX + x;
+            uint offset = _QtsmTileOffsets[tile];
+            uint slot;
+            InterlockedAdd(_QtsmTileCursors[tile], 1u, slot);
+            if (slot < min(_QtsmMaxSplatsPerTile, _QtsmMaxFaceRefs - offset))
+                _QtsmTileSplatIds[offset + slot] = id.x;
+        }
+    }
+}
+
+groupshared QtsmProjectedSplat s_QtsmChunk[QTSM_CHUNK_SIZE];
+groupshared uint s_QtsmTileOffset;
+groupshared uint s_QtsmTileCount;
+groupshared uint s_QtsmTotalCount;
+
+float4 QtsmInterval(QtsmProjectedSplat splat, float2 pixelCenter, float fragCutoff)
+{
+    float4 result = 0.0f;
+    float2 deltaPx = pixelCenter - splat.centerPx;
+    float2 normalized = float2(dot(splat.invAxisX, deltaPx), dot(splat.invAxisY, deltaPx));
+    float r2 = dot(normalized, normalized);
+    if (!(r2 >= splat.radiusSq))
+    {
+        float alpha = saturate(splat.opacity * exp(-r2));
+        if (!(alpha < fragCutoff))
+        {
+            float delta = splat.sigma * sqrt(2.0f * max(0.0f, splat.radiusSq - r2));
+            float2 deltaNdc = deltaPx * 2.0f / _LightScreenParams.xy;
+            float maxPlaneDelta = QtsmMaxPlaneDelta(splat.sigma);
+            float tPlane = splat.t0 + clamp(dot(splat.depthGrad, deltaNdc), -maxPlaneDelta, maxPlaneDelta);
+            float push = min(_ShadowCasterParams.z * delta, _ShadowCasterParams.w);
+            precise float rawStart = tPlane + push;
+            float width = QtsmIntervalWidth(delta, rawStart);
+            precise float rawEnd = rawStart + width;
+            float tStart = max(rawStart, _LightNearPlaneGS);
+            float tEnd = min(rawEnd, _LightFarPlaneGS);
+            if (!(tEnd <= tStart))
+            {
+                float survivingFraction = saturate((tEnd - tStart) / max(width, 1e-6f));
+                result = float4(tStart, tEnd, alpha, survivingFraction);
+            }
+        }
+    }
+    return result;
+}
+
+static const int kQtsmLimbBits = 30;
+static const int kQtsmLimb = int(1u << kQtsmLimbBits);
+static const float kQtsmFixedScale = 65536.0f;
+static const float4 kQtsmThresholds = float4(0.02f, 0.10f, 0.35f, 1.40f);
+
+void QtsmDeposit(float4 interval, float tMin, float binScale, inout int2 bins[QTSM_BIN_COUNT])
+{
+    float tau = min(-log(max(1.0f - interval.z, 1.0f / 65536.0f)), 12.0f) * interval.w;
+    int fixedTau = (int)round(tau * kQtsmFixedScale);
+    float start = clamp((interval.x - tMin) * binScale, 0.0f, (float)QTSM_BIN_COUNT);
+    float end = clamp((interval.y - tMin) * binScale, 0.0f, (float)QTSM_BIN_COUNT);
+    uint first = min((uint)start, (uint)QTSM_BIN_COUNT - 1u);
+    uint last = min((uint)end, (uint)QTSM_BIN_COUNT - 1u);
+
+    int deposited = 0;
+    for (uint bin = first; bin <= last; ++bin)
+    {
+        // Differences of rounded cumulative shares conserve each interval's fixed-point total.
+        int cumulative = bin == last ? fixedTau : (int)round(fixedTau * saturate((bin + 1.0f - start) / (end - start)));
+        int low = bins[bin].x + cumulative - deposited;
+        // Carry the high bits so a dense bin can exceed the signed Q16.16 range.
+        bins[bin] = int2(low & (kQtsmLimb - 1), bins[bin].y + (low >> kQtsmLimbBits));
+        deposited = cumulative;
+    }
+}
+
+[numthreads(8,8,1)]
+void CSQtsmEvaluateFace(uint3 id : SV_DispatchThreadID, uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
+{
+    if (group.x >= _QtsmTilesX || group.y >= _QtsmTilesY)
+        return;
+
+    if (lane == 0)
+    {
+        uint tile = group.y * _QtsmTilesX + group.x;
+        s_QtsmTileOffset = _QtsmTileOffsets[tile];
+        s_QtsmTileCount = min(min(_QtsmTileCounts[tile], _QtsmMaxSplatsPerTile), _QtsmMaxFaceRefs - s_QtsmTileOffset);
+        uint wideCount = min(_QtsmCounters[2], _QtsmMaxWideSplats);
+        s_QtsmTotalCount = s_QtsmTileCount + wideCount;
+    }
+    GroupMemoryBarrierWithGroupSync();
+    uint tileOffset = s_QtsmTileOffset;
+    uint tileCount = s_QtsmTileCount;
+    uint totalCount = s_QtsmTotalCount;
+
+    bool validPixel = all(id.xy < (uint2)_LightScreenParams.xy);
+    float2 pixelCenter = float2(id.xy) + 0.5f;
+    float fragCutoff = QtsmFragmentCutoff();
+    float tMin = _LightFarPlaneGS;
+    float tMax = _LightNearPlaneGS;
+    float binScale = 0.0f;
+    int2 bins[QTSM_BIN_COUNT];
+    [unroll]
+    for (uint bin = 0; bin < QTSM_BIN_COUNT; ++bin)
+        bins[bin] = 0;
+
+    [unroll]
+    for (uint passIndex = 0; passIndex < 2u; ++passIndex)
+    {
+        [loop]
+        for (uint baseIndex = 0; baseIndex < totalCount;)
+        {
+            uint count = min(totalCount - baseIndex, (uint)QTSM_CHUNK_SIZE);
+            if (lane < count)
+            {
+                uint index = baseIndex + lane;
+                uint splatId;
+                if (index < tileCount)
+                    splatId = _QtsmTileSplatIds[tileOffset + index];
+                else
+                    splatId = _QtsmWideSplatIds[index - tileCount];
+                s_QtsmChunk[lane] = _QtsmProjectedSplats[splatId];
+            }
+            GroupMemoryBarrierWithGroupSync();
+
+            if (validPixel && (passIndex == 0 || tMax > tMin))
+            {
+                for (uint i = 0; i < count; ++i)
+                {
+                    float4 interval = QtsmInterval(s_QtsmChunk[i], pixelCenter, fragCutoff);
+                    if (interval.y > interval.x)
+                    {
+                        if (passIndex == 0)
+                        {
+                            tMin = min(tMin, interval.x);
+                            tMax = max(tMax, interval.y);
+                        }
+                        else
+                        {
+                            QtsmDeposit(interval, tMin, binScale, bins);
+                        }
+                    }
+                }
+            }
+            GroupMemoryBarrierWithGroupSync();
+            baseIndex += count;
+        }
+        if (passIndex == 0 && tMax > tMin)
+            binScale = QTSM_BIN_COUNT / (tMax - tMin);
+    }
+
+    if (!validPixel)
+        return;
+
+    float4 crossings = 2.0f;
+    float4 meta = 0.0f;
+    if (tMax > tMin)
+    {
+        float totalTau = 0.0f;
+        [unroll]
+        for (uint bin = 0; bin < QTSM_BIN_COUNT; ++bin)
+        {
+            float binTau = bins[bin].y * (kQtsmLimb / kQtsmFixedScale) + bins[bin].x / kQtsmFixedScale;
+            float nextTau = totalTau + binTau;
+            if (binTau > 0.0f)
+            {
+                [unroll]
+                for (uint q = 0; q < 4u; ++q)
+                {
+                    if (totalTau < kQtsmThresholds[q] && kQtsmThresholds[q] <= nextTau)
+                        crossings[q] = (bin + saturate((kQtsmThresholds[q] - totalTau) / binTau)) / QTSM_BIN_COUNT;
+                }
+            }
+            totalTau = nextTau;
+        }
+        meta = float4(log2(tMin), log2(tMax), min(totalTau, 65000.0f), 1.0f);
+    }
+
+    uint3 texel = uint3(id.xy, _QtsmFaceIndex);
+    _QtsmCrossingsOut[texel] = crossings;
+    _QtsmMetaOut[texel] = meta;
+}
