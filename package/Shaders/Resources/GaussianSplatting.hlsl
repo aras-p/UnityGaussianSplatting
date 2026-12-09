@@ -52,9 +52,9 @@ void CalcEllipsoidDepthPlane(float3 localPos, float4 rot, float3 scaledLocalSize
     depthGrad = gradient * ((perspective ? t0 : 1.0f) / q) / float2(matP._m00, matP._m11);
     raySigma = rsqrt(q);
 
-    if (any(!isfinite(depthGrad)))
+    if (!(abs(depthGrad.x) < 1e30f && abs(depthGrad.y) < 1e30f))
         depthGrad = 0.0f;
-    if (!isfinite(raySigma))
+    if (!(raySigma > 0.0f && raySigma < 1e30f))
         raySigma = 0.002f;
 }
 

@@ -89,7 +89,7 @@ bool GS_IsClearShadowDepth(float rawDepth)
 #endif
 }
 
-int4 GS_QtsmTexel(float3 sampleVec, float faceDepth)
+int GS_QtsmTexel(float3 sampleVec, float faceDepth, out float2 uv)
 {
     // Match the face view matrices, choosing X then Y at edges tied for largest axis.
     float3 axis = abs(sampleVec);
@@ -111,9 +111,8 @@ int4 GS_QtsmTexel(float3 sampleVec, float faceDepth)
         projected = float2(face == 4 ? sampleVec.x : -sampleVec.x, -sampleVec.y);
     }
 
-    float2 uv = 0.5f + 0.5f * projected / faceDepth;
-    int2 texel = clamp(int2(floor(_QtsmParams.x * uv)), 0, int(_QtsmParams.x) - 1);
-    return int4(texel, face, 0);
+    uv = 0.5f + 0.5f * projected / faceDepth;
+    return face;
 }
 
 float GS_DecodeQtsmTransmittance(float4 crossings, float tauTotal, float u)
@@ -138,33 +137,27 @@ float GS_DecodeQtsmTransmittance(float4 crossings, float tauTotal, float u)
     return exp(-lerp(prevTau, tauTotal, (u - prevU) / (1.0f - prevU)));
 }
 
-float GS_SampleQtsmTap(float3 sampleVec, float faceDepth, float effectiveBias, bool includeMeshDepth,
-    out float blockerFaceDepth)
+float2 GS_SampleQtsmTexel(int4 texel, float faceDepth, float effectiveBias, bool includeMeshDepth)
 {
-    int4 texel = GS_QtsmTexel(sampleVec, faceDepth);
     if (includeMeshDepth && _QtsmHasMeshDepth != 0u)
     {
         float meshDepth = _QtsmMeshDepthArray.Load(texel);
         if (meshDepth > 0.0f && meshDepth < _LightFarPlaneGS && faceDepth > meshDepth + effectiveBias)
-        {
-            blockerFaceDepth = meshDepth;
-            return 0.0f;
-        }
+            return float2(0.0f, meshDepth);
     }
 
-    blockerFaceDepth = 0.0f;
     float4 meta = _QtsmMetaArray.Load(texel);
     if (meta.w < 0.5f || meta.z <= 0.0f)
-        return 1.0f;
+        return float2(1.0f, 0.0f);
 
     float evalDepth = faceDepth - effectiveBias;
     float tMin = exp2(meta.x);
     if (evalDepth <= tMin)
-        return 1.0f;
+        return float2(1.0f, 0.0f);
 
     float tMax = exp2(meta.y);
     float4 crossings = _QtsmCrossingsArray.Load(texel);
-    blockerFaceDepth = 0.5f * (tMin + tMax);
+    float blockerFaceDepth = 0.5f * (tMin + tMax);
     [unroll]
     for (int i = 0; i < 4; ++i)
     {
@@ -176,9 +169,36 @@ float GS_SampleQtsmTap(float3 sampleVec, float faceDepth, float effectiveBias, b
     }
 
     if (evalDepth >= tMax)
-        return exp(-meta.z);
+        return float2(exp(-meta.z), blockerFaceDepth);
     float u = saturate((evalDepth - tMin) / max(tMax - tMin, 1e-6f));
-    return GS_DecodeQtsmTransmittance(crossings, meta.z, u);
+    return float2(GS_DecodeQtsmTransmittance(crossings, meta.z, u), blockerFaceDepth);
+}
+
+float GS_SampleQtsmTap(float3 sampleVec, float faceDepth, float effectiveBias, bool includeMeshDepth,
+    out float blockerFaceDepth)
+{
+    float2 uv;
+    int face = GS_QtsmTexel(sampleVec, faceDepth, uv);
+    float2 texCoord = uv * _QtsmParams.x - 0.5f;
+    int2 baseTexel = int2(floor(texCoord));
+    int texelMax = int(_QtsmParams.x) - 1;
+    int2 lo = clamp(baseTexel, 0, texelMax);
+    int2 hi = clamp(baseTexel + 1, 0, texelMax);
+    float2 fraction = frac(texCoord);
+    float4 weights = float4((1.0f - fraction.x) * (1.0f - fraction.y), fraction.x * (1.0f - fraction.y),
+        (1.0f - fraction.x) * fraction.y, fraction.x * fraction.y);
+
+    float2 tap00 = GS_SampleQtsmTexel(int4(lo, face, 0), faceDepth, effectiveBias, includeMeshDepth);
+    float2 tap10 = GS_SampleQtsmTexel(int4(hi.x, lo.y, face, 0), faceDepth, effectiveBias, includeMeshDepth);
+    float2 tap01 = GS_SampleQtsmTexel(int4(lo.x, hi.y, face, 0), faceDepth, effectiveBias, includeMeshDepth);
+    float2 tap11 = GS_SampleQtsmTexel(int4(hi, face, 0), faceDepth, effectiveBias, includeMeshDepth);
+    float4 vis = float4(tap00.x, tap10.x, tap01.x, tap11.x);
+    float4 depths = float4(tap00.y, tap10.y, tap01.y, tap11.y);
+
+    float4 blockerWeights = weights * (1.0f - vis);
+    float blockerWeight = dot(blockerWeights, 1.0f);
+    blockerFaceDepth = dot(blockerWeights, depths) / max(blockerWeight, 1e-6f);
+    return saturate(dot(weights, vis));
 }
 
 float SampleGaussianPointShadowTapFrom(TextureCube shadowCube, float3 sampleVec, float effectiveBias,
@@ -250,10 +270,10 @@ float SampleGaussianPointShadowReceiverPlaneFrom(TextureCube shadowCube, float3 
     float sinTheta = sqrt(saturate(1.0f - NdotL * NdotL));
     bool useQtsm = _ShadowBackendMode == 1u;
     float texelWorldSize = 2.0f * faceDepth * (useQtsm ? _QtsmParams.y : _ShadowPcfParams.y);
-    float normalOffset = _ShadowReceiverParams.x * texelWorldSize * sinTheta +
-        _ShadowReceiverParams.y * clamp(depthStdDev, 0.0f, 0.25f);
+    float normalOffset = _ShadowReceiverParams.x * texelWorldSize * sinTheta;
     float3 biasedVec = lightVec + normal * normalOffset;
-    float effectiveBias = _GSShadowBias + _ShadowPcfParams.z * texelWorldSize;
+    float varianceBias = _ShadowReceiverParams.y * clamp(depthStdDev, 0.0f, 0.25f);
+    float effectiveBias = _GSShadowBias + _ShadowPcfParams.z * texelWorldSize + varianceBias;
     float farFade = GS_ComputeSmoothFarFade(lightVec);
     float diskRadius = _ShadowPcfParams.x * texelWorldSize;
     float centerVisibility = SampleGaussianPointShadowTapFrom(shadowCube, biasedVec, effectiveBias, includeMeshDepth);

@@ -53,7 +53,7 @@ namespace GaussianSplatting.Runtime
         public int shadowCubemapResolution = 1024;
         public float lightNearPlane = 0.5f;
         public float lightFarPlane = 100.0f;
-        public float shadowBias = 0.005f;
+        public float shadowBias = 0.01f;
 
         [Range(0.0f, 1.0f)]
         [Tooltip("그림자 맵 생성 시 이 알파 값보다 낮은 스플랫은 그리지 않습니다.")]
@@ -71,9 +71,9 @@ namespace GaussianSplatting.Runtime
         [Range(0.1f, 1.0f), Tooltip("이 불투명도부터 표면을 불투명하게 처리합니다.")]
         public float shadowSolidOpacity = 0.85f;
         [Range(0.0f, 1.5f), Tooltip("두께에 비례해 그림자 깊이를 뒤로 미는 비율입니다.")]
-        public float shadowBackfaceBias = 0.6f;
+        public float shadowBackfaceBias = 0.85f;
         [Range(0.0f, 0.5f), Tooltip("그림자 깊이를 뒤로 미는 최대 거리입니다.")]
-        public float shadowMaxBackfacePush = 0.08f;
+        public float shadowMaxBackfacePush = 0.14f;
         [Min(0.0f), Tooltip("이보다 큰 저밀도 스플랫을 제외합니다. 0이면 크기 필터를 끕니다.")]
         public float shadowMaxFloaterScale = 0.75f;
         [Range(0.0f, 1.0f), Tooltip("큰 스플랫을 제외할 불투명도 상한입니다.")]
@@ -88,7 +88,7 @@ namespace GaussianSplatting.Runtime
         [Range(0.0f, 4.0f), Tooltip("표면 기울기에 따른 깊이 보정량입니다.")]
         public float shadowNormalBias = 1.25f;
         [Range(0.0f, 4.0f), Tooltip("깊이 편차에 따른 보정량입니다.")]
-        public float shadowVarianceBias = 1.5f;
+        public float shadowVarianceBias = 2.0f;
         [Tooltip("차폐물과의 거리에 따라 그림자 경계를 부드럽게 합니다.")]
         public bool enablePCSS = false;
         [Min(0.001f), Tooltip("부드러운 그림자 계산에 사용할 광원 반경입니다.")]
@@ -322,15 +322,24 @@ namespace GaussianSplatting.Runtime
 
         void MigrateShadowSettings()
         {
-            if (m_ShadowSettingsVersion >= 2) return;
-            shadowBackendMode = ShadowBackendMode.QuantileTransmittance;
-            if (Mathf.Approximately(receiverDepthAlphaCutoff, 0.18f) && Mathf.Approximately(receiverDepthAlphaPower, 1.5f))
+            if (m_ShadowSettingsVersion < 2)
             {
-                receiverDepthAlphaCutoff = 0f;
-                receiverDepthAlphaPower = 1f;
+                shadowBackendMode = ShadowBackendMode.QuantileTransmittance;
+                if (Mathf.Approximately(receiverDepthAlphaCutoff, 0.18f) && Mathf.Approximately(receiverDepthAlphaPower, 1.5f))
+                {
+                    receiverDepthAlphaCutoff = 0f;
+                    receiverDepthAlphaPower = 1f;
+                }
+                if (Mathf.Approximately(denoiserNormalPower, 16f)) denoiserNormalPower = 6f;
             }
-            if (Mathf.Approximately(denoiserNormalPower, 16f)) denoiserNormalPower = 6f;
-            m_ShadowSettingsVersion = 2;
+            if (m_ShadowSettingsVersion < 3)
+            {
+                if (shadowBias == 0.005f) shadowBias = 0.01f;
+                if (shadowBackfaceBias == 0.6f) shadowBackfaceBias = 0.85f;
+                if (shadowMaxBackfacePush == 0.08f) shadowMaxBackfacePush = 0.14f;
+                if (shadowVarianceBias == 1.5f) shadowVarianceBias = 2.0f;
+                m_ShadowSettingsVersion = 3;
+            }
         }
 
         void OnEnable()
@@ -532,7 +541,7 @@ namespace GaussianSplatting.Runtime
 
         const int kQtsmProjectedSplatStride = 56;
         const int kQtsmTileSize = 8;
-        const int kQtsmMaxSplatsPerTile = 256;
+        const int kQtsmMaxSplatsPerTile = 1024;
         const int kQtsmMaxWideSplats = 256;
         const int kQtsmMaxFaceRefs = 2097152;
         const int kQtsmGroupSize = 256;

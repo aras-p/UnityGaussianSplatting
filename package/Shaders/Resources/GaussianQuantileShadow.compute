@@ -8,8 +8,6 @@
 #pragma kernel CSQtsmScatterTiles
 #pragma kernel CSQtsmEvaluateFace
 
-// FXC reports X3577 for the shared depth-plane helper's finite check even with IEEE strictness.
-#pragma warning(disable: 3577)
 #include "GaussianSplatting.hlsl"
 
 #define QTSM_SCAN_SIZE 256
