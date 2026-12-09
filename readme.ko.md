@@ -63,3 +63,15 @@ HDRP 14도 지원하며, 빌트인 렌더 파이프라인(BiRP)에서는 전역 
 | `enableMeshShadowCasting` / `enableMeshShadowReceiving` | `true` / `false` |
 | `meshShadowStrength` | `0.75` |
 | `debugViewMode` | `None` |
+
+## 성능 측정
+
+Unity `6000.0.81f1` URP (`1920×1080`, NVIDIA GeForce RTX 3080, D3D12, 조각상 3개 총 447,294 스플랫 + Plane + Capsule, GPU 동기화 기준 중앙값):
+
+| 구성 | 프레임 시간 | FPS | Shadow RT VRAM |
+| --- | ---: | ---: | ---: |
+| Sorted Blended / QTSM 1024 (정적 캐시) | `12.22 ms` | `81.8` | `149.5 MB` |
+| Sorted Blended / QTSM 1024 (매 프레임 동적 베이크) | `17.40 ms` | `57.5` | `151.4 MB` |
+| Sorted Blended / QTSM 512 (매 프레임 동적 베이크) | `14.28 ms` | `70.0` | `52.4 MB` |
+| Stochastic + Temporal / QTSM 1024 (매 프레임 동적 베이크) | `11.44 ms` | `87.4` | `151.4 MB` |
+| Stochastic + Temporal / QTSM 512 (매 프레임 동적 베이크) | `7.78 ms` | `128.6` | `52.4 MB` |

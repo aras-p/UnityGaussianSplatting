@@ -63,3 +63,15 @@ Defaults for a new [GaussianSplatShadowRenderer](./package/Runtime/GaussianSplat
 | `enableMeshShadowCasting` / `enableMeshShadowReceiving` | `true` / `false` |
 | `meshShadowStrength` | `0.75` |
 | `debugViewMode` | `None` |
+
+## Performance
+
+Measured in Unity `6000.0.81f1` URP (`1920×1080`, NVIDIA GeForce RTX 3080, D3D12, 447,294 splats across 3 statues + Plane + Capsule, GPU-synced median frame time):
+
+| Configuration | Frame Time | FPS | Shadow RT VRAM |
+| --- | ---: | ---: | ---: |
+| Sorted Blended / QTSM 1024 (Static cache) | `12.22 ms` | `81.8` | `149.5 MB` |
+| Sorted Blended / QTSM 1024 (Dynamic every-frame bake) | `17.40 ms` | `57.5` | `151.4 MB` |
+| Sorted Blended / QTSM 512 (Dynamic every-frame bake) | `14.28 ms` | `70.0` | `52.4 MB` |
+| Stochastic + Temporal / QTSM 1024 (Dynamic every-frame bake) | `11.44 ms` | `87.4` | `151.4 MB` |
+| Stochastic + Temporal / QTSM 512 (Dynamic every-frame bake) | `7.78 ms` | `128.6` | `52.4 MB` |
