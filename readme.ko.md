@@ -6,6 +6,8 @@
 분위수 투과율 그림자 맵(QTSM)을 사용하는 전체 디퍼드 그림자 경로는 URP와 HDRP에서 동작하며, Unity `6000.0.81f1`의 URP 17과 HDRP 17에서 검증했습니다.
 HDRP 14도 지원하며, 빌트인 렌더 파이프라인(BiRP)에서는 전역 셰이더 변수로 그림자를 끄고 스플랫을 렌더링합니다.
 
+![Unity 6 URP 양방향 QTSM 점 광원 그림자](./docs/Images/qtsm_hero.jpg)
+
 ## 빠른 시작
 
 1. 바이너리 3DGS `.ply` 또는 `.spz` 파일을 `Assets/StreamingAssets`에 넣습니다. 게임 오브젝트에 `GaussianSplatRenderer`를 추가하고 파일을 **PLY / SPZ** 필드로 끌어다 놓습니다.
@@ -22,6 +24,10 @@ HDRP 14도 지원하며, 빌트인 렌더 파이프라인(BiRP)에서는 전역 
 - 광학 깊이가 τ = 0.02, 0.10, 0.35, 1.40에 도달하는 위치를 슬라이스 6개의 `RGBAHalf` `Texture2DArray`에 기록합니다. 필요하면 `RGBAFloat`를 사용하며, 샘플링 시 2×2 텍셀의 투과율을 이중선형 보간합니다.
 - 타일당 스플랫 수는 전체 100만 개 이하에서 1,024개, 100만 개 초과 250만 개 이하에서 512개, 250만 개 초과에서 256개로 제한합니다. 전체 스플랫이 250만 개를 넘거나 `RGBAFloat`를 쓰면 면당 최대 해상도는 512×512입니다.
 - 기존 깊이 기반 백엔드를 사용하려면 인스펙터에서 `StochasticDepth`를 선택합니다.
+
+![Shadow Off vs Legacy Stochastic Depth vs Compute Tile QTSM 비교](./docs/Images/qtsm_render_comparison.jpg)
+
+![기존 Stochastic Depth 마스크 vs Compute Tile QTSM 볼류메트릭 마스크 비교](./docs/Images/qtsm_mask_comparison.jpg)
 
 ### Sorted Blended와 Stochastic + Temporal
 

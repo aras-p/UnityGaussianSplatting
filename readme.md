@@ -6,6 +6,8 @@ Based on [aras-p/UnityGaussianSplatting](https://github.com/aras-p/UnityGaussian
 The full deferred shadow path with quantile transmittance shadow maps (QTSM) runs on URP and HDRP, verified with URP 17 and HDRP 17 on Unity `6000.0.81f1`.
 HDRP 14 is also supported. The Built-in Render Pipeline (BiRP) renders splats with shader globals set to disable shadows.
 
+![Bidirectional QTSM point-light shadows in Unity 6 URP](./docs/Images/qtsm_hero.jpg)
+
 ## Quick Start
 
 1. Put a binary 3DGS `.ply` or `.spz` file in `Assets/StreamingAssets`. Add a `GaussianSplatRenderer` and drag the file into its **PLY / SPZ** field.
@@ -22,6 +24,10 @@ HDRP 14 is also supported. The Built-in Render Pipeline (BiRP) renders splats wi
 - A six-slice `RGBAHalf` `Texture2DArray` stores the depths where optical depth reaches τ = 0.02, 0.10, 0.35 and 1.40, with `RGBAFloat` as a fallback. Sampling bilinearly blends transmittance over 2×2 texels.
 - Up to 1 million splats, each tile accepts 1,024 entries. The limit drops to 512 through 2.5 million splats and 256 above that. Above 2.5 million, or with the float fallback, each face is capped at 512×512.
 - Select `StochasticDepth` in the Inspector to use the legacy backend.
+
+![Shadow Off vs Legacy Stochastic Depth vs Compute Tile QTSM](./docs/Images/qtsm_render_comparison.jpg)
+
+![Legacy Stochastic Depth Mask vs Compute Tile QTSM Mask](./docs/Images/qtsm_mask_comparison.jpg)
 
 ### Sorted Blended and Stochastic + Temporal
 
