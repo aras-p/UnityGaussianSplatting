@@ -26,3 +26,6 @@
 /projects/**/obj/*
 *.sln.DotSettings.user
 projects/GaussianExample/Assets/StreamingAssets/**
+
+/models/*
+/docs/references/*
