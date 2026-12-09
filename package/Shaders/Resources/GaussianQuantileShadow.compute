@@ -142,72 +142,76 @@ bool QtsmTryProject(uint index, out QtsmProjectedSplat splat, out uint2 minTile,
     splat = (QtsmProjectedSplat)0;
     minTile = 0;
     maxTile = 0;
-    if (index >= _SplatCount)
-        return false;
+    bool result = false;
 
-    SharedLightData source = _SharedLightDataInput[_SplatOffset + index];
-    float fragCutoff = QtsmFragmentCutoff();
-    if (!(source.opacity >= max(_ShadowMinOpacity, fragCutoff)))
-        return false;
+    if (index < _SplatCount)
+    {
+        SharedLightData source = _SharedLightDataInput[_SplatOffset + index];
+        float fragCutoff = QtsmFragmentCutoff();
+        if (source.opacity >= max(_ShadowMinOpacity, fragCutoff))
+        {
+            float4 centerClip = mul(_LightMVPMatrix, float4(source.splatLocalPos, 1.0f));
+            if (centerClip.w > 0.0001f && all(isfinite(centerClip)))
+            {
+                splat.centerPx = (0.5f + 0.5f * (centerClip.xy / centerClip.w)) * _LightScreenParams.xy;
+                splat.t0 = centerClip.w;
+                splat.opacity = source.opacity;
+                splat.radiusSq = CalcShadowCutoffRadiusSq(source.opacity, fragCutoff);
+                if (splat.radiusSq > 0.0f)
+                {
+                    float3x3 rotationScale = CalcMatrixFromRotationScale(source.rot, source.scale);
+                    float3 cov3d0, cov3d1;
+                    CalcCovariance3D(rotationScale, cov3d0, cov3d1);
+                    float3 cov = CalcCovariance2D(source.splatLocalPos, cov3d0, cov3d1, _LightModelViewMatrix, _LightProjMatrix, _LightScreenParams);
+                    if (all(isfinite(cov)))
+                    {
+                        // The helper mirrors Y in the covariance. Undo that sign before factoring in raw NDC.
+                        float stdX = sqrt(cov.x);
+                        float lowerY = -cov.y / stdX;
+                        float stdY = sqrt(max(0.3f, cov.z - lowerY * lowerY));
+                        float cutoffRadius = sqrt(2.0f * splat.radiusSq);
+                        float2 extent = cutoffRadius * float2(stdX, length(float2(lowerY, stdY)));
+                        float2 minPx = splat.centerPx - extent;
+                        float2 maxPx = splat.centerPx + extent;
+                        if (!(any(maxPx < 0.0f) || any(minPx >= _LightScreenParams.xy)))
+                        {
+                            float invX = rsqrt(2.0f) / stdX;
+                            float invY = rsqrt(2.0f) / stdY;
+                            splat.invAxisX = float2(invX, 0.0f);
+                            splat.invAxisY = float2(-lowerY / stdX * invY, invY);
+                            CalcEllipsoidDepthPlane(source.splatLocalPos, source.rot, source.scale,
+                                _LightModelViewMatrix, _LightProjMatrix, splat.depthGrad, splat.sigma);
 
-    float4 centerClip = mul(_LightMVPMatrix, float4(source.splatLocalPos, 1.0f));
-    if (centerClip.w <= 0.0001f || any(!isfinite(centerClip)))
-        return false;
+                            // Bound the tilted plane over the projected ellipse, then include its full ray interval.
+                            float2 depthGradPx = splat.depthGrad * 2.0f / _LightScreenParams.xy;
+                            float2 planeAxes = float2(dot(depthGradPx, float2(stdX, lowerY)), depthGradPx.y * stdY);
+                            float planeReach = min(QtsmMaxPlaneDelta(splat.sigma), cutoffRadius * length(planeAxes));
+                            float halfDepth = cutoffRadius * splat.sigma;
+                            float radius3D = cutoffRadius * length(mul(_LightModelViewMatrix[2].xyz, rotationScale));
+                            float minPush = min(min(0.0f, _ShadowCasterParams.z * halfDepth), _ShadowCasterParams.w);
+                            float maxPush = min(max(0.0f, _ShadowCasterParams.z * halfDepth), _ShadowCasterParams.w);
+                            float minStart = splat.t0 - planeReach + minPush;
+                            float maxStart = splat.t0 + planeReach + maxPush;
+                            float maxEnd = maxStart + QtsmIntervalWidth(halfDepth, maxStart);
+                            if (!(max(maxEnd, splat.t0 + radius3D) <= _LightNearPlaneGS ||
+                                  min(minStart, splat.t0 - radius3D) >= _LightFarPlaneGS))
+                            {
+                                bool straddlesNear = minStart < _LightNearPlaneGS && maxEnd > _LightNearPlaneGS;
+                                float2 tileLimit = float2(_QtsmTilesX - 1u, _QtsmTilesY - 1u);
+                                minTile = (uint2)clamp(floor(minPx / QTSM_TILE_SIZE), 0.0f, tileLimit);
+                                maxTile = (uint2)clamp(floor(maxPx / QTSM_TILE_SIZE), 0.0f, tileLimit);
+                                splat.tileRect0 = QtsmPackTile(minTile) | (straddlesNear ? QTSM_STRADDLES_NEAR : 0u);
+                                splat.tileRect1 = QtsmPackTile(maxTile);
+                                result = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 
-    splat.centerPx = (0.5f + 0.5f * (centerClip.xy / centerClip.w)) * _LightScreenParams.xy;
-    splat.t0 = centerClip.w;
-    splat.opacity = source.opacity;
-    splat.radiusSq = CalcShadowCutoffRadiusSq(source.opacity, fragCutoff);
-    if (splat.radiusSq <= 0.0f)
-        return false;
-
-    float3x3 rotationScale = CalcMatrixFromRotationScale(source.rot, source.scale);
-    float3 cov3d0, cov3d1;
-    CalcCovariance3D(rotationScale, cov3d0, cov3d1);
-    float3 cov = CalcCovariance2D(source.splatLocalPos, cov3d0, cov3d1, _LightModelViewMatrix, _LightProjMatrix, _LightScreenParams);
-    if (any(!isfinite(cov)))
-        return false;
-
-    // The helper mirrors Y in the covariance. Undo that sign before factoring in raw NDC.
-    float stdX = sqrt(cov.x);
-    float lowerY = -cov.y / stdX;
-    float stdY = sqrt(max(0.3f, cov.z - lowerY * lowerY));
-    float cutoffRadius = sqrt(2.0f * splat.radiusSq);
-    float2 extent = cutoffRadius * float2(stdX, length(float2(lowerY, stdY)));
-    float2 minPx = splat.centerPx - extent;
-    float2 maxPx = splat.centerPx + extent;
-    if (any(maxPx < 0.0f) || any(minPx >= _LightScreenParams.xy))
-        return false;
-
-    float invX = rsqrt(2.0f) / stdX;
-    float invY = rsqrt(2.0f) / stdY;
-    splat.invAxisX = float2(invX, 0.0f);
-    splat.invAxisY = float2(-lowerY / stdX * invY, invY);
-    CalcEllipsoidDepthPlane(source.splatLocalPos, source.rot, source.scale,
-        _LightModelViewMatrix, _LightProjMatrix, splat.depthGrad, splat.sigma);
-
-    // Bound the tilted plane over the projected ellipse, then include its full ray interval.
-    float2 depthGradPx = splat.depthGrad * 2.0f / _LightScreenParams.xy;
-    float2 planeAxes = float2(dot(depthGradPx, float2(stdX, lowerY)), depthGradPx.y * stdY);
-    float planeReach = min(QtsmMaxPlaneDelta(splat.sigma), cutoffRadius * length(planeAxes));
-    float halfDepth = cutoffRadius * splat.sigma;
-    float radius3D = cutoffRadius * length(mul(_LightModelViewMatrix[2].xyz, rotationScale));
-    float minPush = min(min(0.0f, _ShadowCasterParams.z * halfDepth), _ShadowCasterParams.w);
-    float maxPush = min(max(0.0f, _ShadowCasterParams.z * halfDepth), _ShadowCasterParams.w);
-    float minStart = splat.t0 - planeReach + minPush;
-    float maxStart = splat.t0 + planeReach + maxPush;
-    float maxEnd = maxStart + QtsmIntervalWidth(halfDepth, maxStart);
-    if (max(maxEnd, splat.t0 + radius3D) <= _LightNearPlaneGS ||
-        min(minStart, splat.t0 - radius3D) >= _LightFarPlaneGS)
-        return false;
-
-    bool straddlesNear = minStart < _LightNearPlaneGS && maxEnd > _LightNearPlaneGS;
-    float2 tileLimit = float2(_QtsmTilesX - 1u, _QtsmTilesY - 1u);
-    minTile = (uint2)clamp(floor(minPx / QTSM_TILE_SIZE), 0.0f, tileLimit);
-    maxTile = (uint2)clamp(floor(maxPx / QTSM_TILE_SIZE), 0.0f, tileLimit);
-    splat.tileRect0 = QtsmPackTile(minTile) | (straddlesNear ? QTSM_STRADDLES_NEAR : 0u);
-    splat.tileRect1 = QtsmPackTile(maxTile);
-    return true;
+    return result;
 }
 
 groupshared uint s_QtsmGroupProjectedCount;

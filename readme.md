@@ -66,12 +66,15 @@ Defaults for a new [GaussianSplatShadowRenderer](./package/Runtime/GaussianSplat
 
 ## Performance
 
-Measured in Unity `6000.0.81f1` URP (`1920×1080`, NVIDIA GeForce RTX 3080, D3D12, 447,294 splats across 3 statues + Plane + Capsule, GPU-synced median frame time):
+Measured in Unity `6000.0.81f1` URP (`1920×1080`, NVIDIA GeForce RTX 3080, 447,294 splats across 3 statues + Plane + Capsule, GPU-synced median frame time):
 
-| Configuration | Frame Time | FPS | Shadow RT VRAM |
+| Configuration | D3D12 | Vulkan | Shadow RT VRAM |
 | --- | ---: | ---: | ---: |
-| Sorted Blended / QTSM 1024 (Static cache) | `12.22 ms` | `81.8` | `149.5 MB` |
-| Sorted Blended / QTSM 1024 (Dynamic every-frame bake) | `17.40 ms` | `57.5` | `151.4 MB` |
-| Sorted Blended / QTSM 512 (Dynamic every-frame bake) | `14.28 ms` | `70.0` | `52.4 MB` |
-| Stochastic + Temporal / QTSM 1024 (Dynamic every-frame bake) | `11.44 ms` | `87.4` | `151.4 MB` |
-| Stochastic + Temporal / QTSM 512 (Dynamic every-frame bake) | `7.78 ms` | `128.6` | `52.4 MB` |
+| Sorted Blended / QTSM 1024 (Static cache) | `12.22 ms` (`81.8 FPS`) | `12.22 ms` (`81.8 FPS`) | `149.5 MB` |
+| Sorted Blended / QTSM 1024 (Dynamic every-frame bake) | `17.40 ms` (`57.5 FPS`) | `15.36 ms` (`65.1 FPS`) | `151.4 MB` |
+| Sorted Blended / QTSM 512 (Dynamic every-frame bake) | `14.28 ms` (`70.0 FPS`) | `13.99 ms` (`71.5 FPS`) | `52.4 MB` |
+| Stochastic + Temporal / QTSM 1024 (Static cache) | — | `4.22 ms` (`237.0 FPS`) | `149.5 MB` |
+| Stochastic + Temporal / QTSM 1024 (Dynamic every-frame bake) | `11.44 ms` (`87.4 FPS`) | `8.90 ms` (`112.4 FPS`) | `151.4 MB` |
+| Stochastic + Temporal / QTSM 512 (Dynamic every-frame bake) | `7.78 ms` (`128.6 FPS`) | `7.37 ms` (`135.6 FPS`) | `52.4 MB` |
+
+> **Graphics APIs:** Verified on **Direct3D 12** and **Vulkan** with identical visual output and zero tile overflow. Although [GaussianQuantileShadow.compute](./package/Shaders/Resources/GaussianQuantileShadow.compute) is wave-free Shader Model 5.0, upstream v2.0.0 splat rendering (`GaussianSplatUtilities.compute` / `DeviceRadixSort.hlsl`) requires SM 6.0 wave operations (`wavebasic` / `waveballot`), so full splat rendering requires **D3D12, Vulkan, or Metal** (Direct3D 11 and OpenGL Core do not render splats).

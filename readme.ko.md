@@ -66,12 +66,15 @@ HDRP 14도 지원하며, 빌트인 렌더 파이프라인(BiRP)에서는 전역 
 
 ## 성능 측정
 
-Unity `6000.0.81f1` URP (`1920×1080`, NVIDIA GeForce RTX 3080, D3D12, 조각상 3개 총 447,294 스플랫 + Plane + Capsule, GPU 동기화 기준 중앙값):
+Unity `6000.0.81f1` URP (`1920×1080`, NVIDIA GeForce RTX 3080, 조각상 3개 총 447,294 스플랫 + Plane + Capsule, GPU 동기화 기준 중앙값):
 
-| 구성 | 프레임 시간 | FPS | Shadow RT VRAM |
+| 구성 | D3D12 | Vulkan | Shadow RT VRAM |
 | --- | ---: | ---: | ---: |
-| Sorted Blended / QTSM 1024 (정적 캐시) | `12.22 ms` | `81.8` | `149.5 MB` |
-| Sorted Blended / QTSM 1024 (매 프레임 동적 베이크) | `17.40 ms` | `57.5` | `151.4 MB` |
-| Sorted Blended / QTSM 512 (매 프레임 동적 베이크) | `14.28 ms` | `70.0` | `52.4 MB` |
-| Stochastic + Temporal / QTSM 1024 (매 프레임 동적 베이크) | `11.44 ms` | `87.4` | `151.4 MB` |
-| Stochastic + Temporal / QTSM 512 (매 프레임 동적 베이크) | `7.78 ms` | `128.6` | `52.4 MB` |
+| Sorted Blended / QTSM 1024 (정적 캐시) | `12.22 ms` (`81.8 FPS`) | `12.22 ms` (`81.8 FPS`) | `149.5 MB` |
+| Sorted Blended / QTSM 1024 (매 프레임 동적 베이크) | `17.40 ms` (`57.5 FPS`) | `15.36 ms` (`65.1 FPS`) | `151.4 MB` |
+| Sorted Blended / QTSM 512 (매 프레임 동적 베이크) | `14.28 ms` (`70.0 FPS`) | `13.99 ms` (`71.5 FPS`) | `52.4 MB` |
+| Stochastic + Temporal / QTSM 1024 (정적 캐시) | — | `4.22 ms` (`237.0 FPS`) | `149.5 MB` |
+| Stochastic + Temporal / QTSM 1024 (매 프레임 동적 베이크) | `11.44 ms` (`87.4 FPS`) | `8.90 ms` (`112.4 FPS`) | `151.4 MB` |
+| Stochastic + Temporal / QTSM 512 (매 프레임 동적 베이크) | `7.78 ms` (`128.6 FPS`) | `7.37 ms` (`135.6 FPS`) | `52.4 MB` |
+
+> **그래픽스 API:** **Direct3D 12**와 **Vulkan**에서 동일한 렌더링 품질과 타일 오버플로 `0`을 검증했습니다. [GaussianQuantileShadow.compute](./package/Shaders/Resources/GaussianQuantileShadow.compute) 자체는 웨이브 연산 없는 Shader Model 5.0이지만, 업스트림 v2.0.0 스플랫 렌더러(`GaussianSplatUtilities.compute` / `DeviceRadixSort.hlsl`)가 SM 6.0 웨이브 연산(`wavebasic` / `waveballot`)을 요구하므로 전체 스플랫 렌더링에는 **D3D12, Vulkan 또는 Metal**이 필요합니다 (Direct3D 11 및 OpenGL Core에서는 스플랫이 출력되지 않습니다).
