@@ -347,30 +347,33 @@ groupshared uint s_QtsmTotalCount;
 
 float4 QtsmInterval(QtsmProjectedSplat splat, float2 pixelCenter, float fragCutoff)
 {
+    float4 result = 0.0f;
     float2 deltaPx = pixelCenter - splat.centerPx;
     float2 normalized = float2(dot(splat.invAxisX, deltaPx), dot(splat.invAxisY, deltaPx));
     float r2 = dot(normalized, normalized);
-    if (r2 >= splat.radiusSq)
-        return 0.0f;
-
-    float alpha = saturate(splat.opacity * exp(-r2));
-    if (alpha < fragCutoff)
-        return 0.0f;
-
-    float delta = splat.sigma * sqrt(2.0f * max(0.0f, splat.radiusSq - r2));
-    float2 deltaNdc = deltaPx * 2.0f / _LightScreenParams.xy;
-    float maxPlaneDelta = QtsmMaxPlaneDelta(splat.sigma);
-    float tPlane = splat.t0 + clamp(dot(splat.depthGrad, deltaNdc), -maxPlaneDelta, maxPlaneDelta);
-    float push = min(_ShadowCasterParams.z * delta, _ShadowCasterParams.w);
-    precise float rawStart = tPlane + push;
-    float width = QtsmIntervalWidth(delta, rawStart);
-    precise float rawEnd = rawStart + width;
-    float tStart = max(rawStart, _LightNearPlaneGS);
-    float tEnd = min(rawEnd, _LightFarPlaneGS);
-    if (tEnd <= tStart)
-        return 0.0f;
-    float survivingFraction = saturate((tEnd - tStart) / max(width, 1e-6f));
-    return float4(tStart, tEnd, alpha, survivingFraction);
+    if (!(r2 >= splat.radiusSq))
+    {
+        float alpha = saturate(splat.opacity * exp(-r2));
+        if (!(alpha < fragCutoff))
+        {
+            float delta = splat.sigma * sqrt(2.0f * max(0.0f, splat.radiusSq - r2));
+            float2 deltaNdc = deltaPx * 2.0f / _LightScreenParams.xy;
+            float maxPlaneDelta = QtsmMaxPlaneDelta(splat.sigma);
+            float tPlane = splat.t0 + clamp(dot(splat.depthGrad, deltaNdc), -maxPlaneDelta, maxPlaneDelta);
+            float push = min(_ShadowCasterParams.z * delta, _ShadowCasterParams.w);
+            precise float rawStart = tPlane + push;
+            float width = QtsmIntervalWidth(delta, rawStart);
+            precise float rawEnd = rawStart + width;
+            float tStart = max(rawStart, _LightNearPlaneGS);
+            float tEnd = min(rawEnd, _LightFarPlaneGS);
+            if (!(tEnd <= tStart))
+            {
+                float survivingFraction = saturate((tEnd - tStart) / max(width, 1e-6f));
+                result = float4(tStart, tEnd, alpha, survivingFraction);
+            }
+        }
+    }
+    return result;
 }
 
 static const int kQtsmLimbBits = 30;

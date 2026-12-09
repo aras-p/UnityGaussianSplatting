@@ -541,7 +541,7 @@ namespace GaussianSplatting.Runtime
 
         const int kQtsmProjectedSplatStride = 56;
         const int kQtsmTileSize = 8;
-        const int kQtsmMaxSplatsPerTile = 1024;
+        const int kQtsmLargeSceneSplatCount = 2_500_000;
         const int kQtsmMaxWideSplats = 256;
         const int kQtsmMaxFaceRefs = 2097152;
         const int kQtsmGroupSize = 256;
@@ -606,8 +606,14 @@ namespace GaussianSplatting.Runtime
             return true;
         }
 
+        // Bound the per-pixel QTSM work in a six-face bake on large scenes.
+        int EffectiveQtsmMaxSplatsPerTile => m_TotalSplats <= 1_000_000 ? 1024 :
+            m_TotalSplats <= kQtsmLargeSceneSplatCount ? 512 : 256;
+
         int EffectiveResolution => EffectiveShadowBackendMode == ShadowBackendMode.StochasticDepth ? shadowCubemapResolution :
-            (Mathf.Clamp(shadowCubemapResolution, 64, m_QtsmFormat == GraphicsFormat.R32G32B32A32_SFloat ? 512 : 1024) + 7) / 8 * 8;
+            (Mathf.Clamp(shadowCubemapResolution, 64,
+                m_TotalSplats > kQtsmLargeSceneSplatCount || m_QtsmFormat == GraphicsFormat.R32G32B32A32_SFloat ? 512 : 1024) +
+                kQtsmTileSize - 1) / kQtsmTileSize * kQtsmTileSize;
 
         private static void ReleaseTexture(ref RenderTexture rt)
         {
@@ -718,7 +724,7 @@ namespace GaussianSplatting.Runtime
             cmd.SetComputeIntParam(cs, "_QtsmTilesY", tiles);
             cmd.SetComputeIntParam(cs, "_QtsmNumTiles", numTiles);
             cmd.SetComputeIntParam(cs, "_QtsmNumBlocks", blocks);
-            cmd.SetComputeIntParam(cs, "_QtsmMaxSplatsPerTile", kQtsmMaxSplatsPerTile);
+            cmd.SetComputeIntParam(cs, "_QtsmMaxSplatsPerTile", EffectiveQtsmMaxSplatsPerTile);
             cmd.SetComputeIntParam(cs, "_QtsmMaxFaceRefs", kQtsmMaxFaceRefs);
             cmd.SetComputeIntParam(cs, "_QtsmMaxWideSplats", kQtsmMaxWideSplats);
 
@@ -972,6 +978,7 @@ namespace GaussianSplatting.Runtime
         internal void SetGlobalShadowParameters(CommandBuffer cmd, bool normalizePhysicalIntensity = false)
         {
             if (!HasValidLightSource) return;
+            int res = EffectiveResolution;
             float near = GetEffectiveNearPlane();
             float far = GetEffectiveFarPlane();
 
@@ -985,7 +992,7 @@ namespace GaussianSplatting.Runtime
 
             float pcfRadius = shadowSoftnessQuality == ShadowSoftnessQuality.Hard ? 0.0f : Mathf.Max(0.0f, pcfFilterRadius);
             cmd.SetGlobalVector(s_ShadowPcfParamsID_Main, new Vector4(pcfRadius,
-                1.0f / EffectiveResolution, Mathf.Max(0.0f, shadowDistanceBiasScale), (float)shadowSoftnessQuality));
+                1.0f / res, Mathf.Max(0.0f, shadowDistanceBiasScale), (float)shadowSoftnessQuality));
 
             Color directLight = Color.white * lightBrightness;
             if (pointLight != null && syncUnityLightSettings)
@@ -1010,7 +1017,6 @@ namespace GaussianSplatting.Runtime
 
             cmd.SetGlobalInteger(GaussianSplatRenderer.Props.ShadowEnabled, 1);
             cmd.SetGlobalInteger(GaussianSplatRenderer.Props.ShadowBackendMode, (int)EffectiveShadowBackendMode);
-            int res = EffectiveResolution;
             cmd.SetGlobalVector(GaussianSplatRenderer.Props.QtsmParams, new Vector4(res, 1f / res, 0, 0));
             cmd.SetGlobalVector(s_GSDepthFilterParamsID, new Vector4(receiverDepthAlphaCutoff, receiverDepthAlphaPower, 0f, 0f));
             cmd.SetGlobalVector(s_ShadowReceiverParamsID, new Vector4(shadowNormalBias, shadowVarianceBias, enablePCSS ? 1f : 0f, lightRadius));
